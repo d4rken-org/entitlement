@@ -14,7 +14,11 @@ internal data class Purchase(
     val purchaseTime: Long = 0L,
     val acknowledged: Boolean = true,
     val autoRenewing: Boolean = false,
-)
+) {
+    /** Without the token: purchase tokens must not reach logs or bug reports. */
+    override fun toString() = "Purchase(productIds=$productIds, state=$state, purchaseTime=$purchaseTime, " +
+        "acknowledged=$acknowledged, autoRenewing=$autoRenewing)"
+}
 
 /** BillingClient.BillingResponseCode values. */
 internal object Codes {

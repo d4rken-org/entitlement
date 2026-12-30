@@ -11,6 +11,13 @@ data class EntitlementConfig(
     /** How long [ProDisplay.firstFrame] waits for the local history read. */
     val firstFrameTimeoutMs: Long = 500L,
 ) {
+    init {
+        val duplicates = products.groupBy { it.id }.filterValues { it.size > 1 }.keys
+        require(duplicates.isEmpty()) { "Products configured more than once: $duplicates" }
+        require(graceSubscriptionMs >= 0 && graceOneTimeMs >= 0) { "Grace windows can't be negative" }
+        require(decisionDeadlineMs >= 0 && firstFrameTimeoutMs >= 0) { "Timeouts can't be negative" }
+    }
+
     companion object {
         const val DAY_MS = 24 * 60 * 60 * 1000L
     }

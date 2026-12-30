@@ -1,6 +1,6 @@
 package eu.darken.entitlement.foss
 
-/** What the app's codec reads from its unlock record (`settings_foss` / `foss.upgrade` today). */
+/** What the app's codec reads from its unlock record. */
 sealed interface FossRecord {
     data class Present(val upgradedAtMs: Long) : FossRecord
 

@@ -51,24 +51,29 @@ data class ProviderStatus(
 data class ProviderUpdate(val answer: ProviderAnswer?, val status: ProviderStatus) {
     fun checkCoherent() {
         when (answer) {
-            ProviderAnswer.Absent -> check(status.liveProducts.isEmpty()) { "Absent with live products: $this" }
+            ProviderAnswer.Absent -> check(status.liveProducts.isEmpty()) {
+                "Absent with live products ${status.liveProducts}"
+            }
             ProviderAnswer.Unavailable -> check(status.unavailable && status.liveProducts.isEmpty()) {
-                "Unavailable without the flag: $this"
+                "Unavailable with unavailable=${status.unavailable}, live products ${status.liveProducts}"
             }
             else -> Unit
         }
     }
 }
 
-/** What screens may see of something a provider holds. [id] is the provider's own identity for it, never shown. */
+/** What screens may see of something a provider holds. */
 data class Holding(
-    /** Stable identity within the provider (Play: the purchase token, never shown or logged). */
+    /** Stable identity within the provider, e.g. Play's purchase token. Left out of [toString]. */
     val id: String,
     val productIds: List<String>,
     val autoRenewing: Boolean = false,
     val since: Long = 0L,
     val acknowledged: Boolean = true,
-)
+) {
+    override fun toString() =
+        "Holding(productIds=$productIds, autoRenewing=$autoRenewing, since=$since, acknowledged=$acknowledged)"
+}
 
 enum class Outcome { OK, TEMPORARY, UNAVAILABLE, CANCELLED, ALREADY_OWNED, ITEM_UNAVAILABLE, PERMANENT }
 

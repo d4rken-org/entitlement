@@ -67,8 +67,7 @@ internal class PlayDriver(
                 val startSeq = state.seq
                 val connId = state.connId
                 scope.launch {
-                    // Single attempts for now: inline retries, the pass-level abort and the WorkManager safety net
-                    // come with the ack pass.
+                    // One attempt per sighting; the token is released either way, so the next sighting retries.
                     try {
                         val result = attempt { withTimeoutOrNull(queryTimeoutMs) { edge.acknowledge(effect.purchase) } }
                             ?: PlayResult.timeout("ack")
@@ -95,15 +94,19 @@ internal fun playStore(
     queryTimeoutMs: Long = 30_000L,
     hydrationRetriesMs: List<Long> = listOf(5_000L, 30_000L, 120_000L),
     dispatcher: CoroutineContext = Dispatchers.Default,
-) = EntitlementStore(
-    scope,
-    Engine(Policy(PolicyCatalog.from(config), Source.PLAY), PlayReducer(config)),
-    PlayDriver(edge, queryTimeoutMs),
-    storage,
-    clock,
-    hooks,
-    decisionTimeoutMs = config.decisionDeadlineMs,
-    firstFrameTimeoutMs = config.firstFrameTimeoutMs,
-    hydrationRetriesMs = hydrationRetriesMs,
-    dispatcher = dispatcher,
-)
+): EntitlementStore<PlayState> {
+    // Without products every purchase is unknown, and the first complete lookup would end every payer's grace.
+    require(config.products.isNotEmpty()) { "The Play flavor needs the products that grant Pro" }
+    return EntitlementStore(
+        scope,
+        Engine(Policy(PolicyCatalog.from(config), Source.PLAY), PlayReducer(config)),
+        PlayDriver(edge, queryTimeoutMs),
+        storage,
+        clock,
+        hooks,
+        decisionTimeoutMs = config.decisionDeadlineMs,
+        firstFrameTimeoutMs = config.firstFrameTimeoutMs,
+        hydrationRetriesMs = hydrationRetriesMs,
+        dispatcher = dispatcher,
+    )
+}

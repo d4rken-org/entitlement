@@ -85,8 +85,13 @@ data class PolicyState(
     /** Wall-clock time of the provider's latest ownership answer (Confirmed or Absent), for the daily revalidation. */
     val lastOwnershipCheckAt: Long = 0L,
     /**
-     * A confirmation that was not complete arrived while the stored history was unreadable: it can't know whether it
-     * would shrink a stored one-time class, so it isn't written until the history is read or given up on.
+     * The stored history is unreadable and may still be read, and nothing in this process has superseded it: its
+     * one-time class could still apply to a confirmation that is not complete.
+     */
+    val storedClassPending: Boolean = false,
+    /**
+     * A confirmation that was not complete arrived while [storedClassPending]: it can't know whether it would shrink a
+     * stored one-time class, so it isn't written until the history is read, given up on, or superseded.
      */
     val heldPartial: Boolean = false,
 )
@@ -108,10 +113,15 @@ class Policy(private val catalog: PolicyCatalog, private val source: Source) {
             } else {
                 // The provider starts only once the history is known (or known to be unreadable): no answer races it.
                 fx += Effect.StartProvider
-                s.copy(hydrated = true, hydrationFailed = input.readFailed, record = input.record)
+                s.copy(
+                    hydrated = true,
+                    hydrationFailed = input.readFailed,
+                    storedClassPending = input.readFailed,
+                    record = input.record,
+                )
             }
             is Input.HistoryRecovered -> onHistoryRecovered(s, input, fx)
-            Input.HistoryUnrecoverable -> release(s, fx)
+            Input.HistoryUnrecoverable -> release(s.copy(storedClassPending = false), fx)
             is Input.Update -> onUpdate(s, input.update, now, fx)
             // Processes that never come to the foreground live for weeks: re-check daily so a lapsed subscription ends
             // and a live one keeps its confirmation fresh.
@@ -140,11 +150,13 @@ class Policy(private val catalog: PolicyCatalog, private val source: Source) {
             is ProviderAnswer.Confirmed -> confirm(next, answer, now).copy(
                 lastOwnershipCheckAt = now,
                 // Only an answer that can't shrink a class may be held; a complete one supersedes whatever is on disk.
-                heldPartial = !answer.complete && (next.hydrationFailed || next.heldPartial),
+                storedClassPending = next.storedClassPending && !answer.complete,
+                heldPartial = !answer.complete && next.storedClassPending,
             )
             ProviderAnswer.Absent -> next.copy(
                 record = next.record.copy(verdict = Verdict.Absent(now)),
                 lastOwnershipCheckAt = now,
+                storedClassPending = false,
                 heldPartial = false,
             )
             // The grace-hint clock starts only when ownership isn't live: an offer lookup failing next to a current
@@ -178,6 +190,7 @@ class Policy(private val catalog: PolicyCatalog, private val source: Source) {
         }
         val next = s.copy(
             hydrationFailed = false,
+            storedClassPending = false,
             record = Record(
                 verdict = verdict,
                 unconfirmedSince = if (fresh) input.record.unconfirmedSince else s.record.unconfirmedSince,
@@ -208,6 +221,8 @@ class Policy(private val catalog: PolicyCatalog, private val source: Source) {
 
     private fun noteUnconfirmed(s: PolicyState, now: Long): PolicyState {
         val v = s.record.verdict as? Verdict.Confirmed ?: return s
+        // A permanent unlock has no grace to hint at.
+        if (catalog.kindOf(v.productId) == Kind.PERMANENT) return s
         val since = now - v.at
         if (since <= 0 || since >= catalog.graceMs(v.productId)) return s
         if (s.record.unconfirmedSince in v.at..now) return s

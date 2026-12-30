@@ -21,7 +21,9 @@ internal sealed interface PlayInput : Input {
     data class PurchasesUpdated(val result: PlayResult, val purchases: List<Purchase>) : PlayInput
     /** A non-query call (ack, product details, launch) on connection [connId], started at [startSeq], came back non-OK. */
     data class ActionFailed(val result: PlayResult, val startSeq: Long, val connId: Long) : PlayInput
-    data class AckFinished(val token: String) : PlayInput
+    data class AckFinished(val token: String) : PlayInput {
+        override fun toString() = "AckFinished"
+    }
     /** Someone wants billing now: cut a pending reconnect backoff short. */
     data object Demand : PlayInput
     data class ReconnectDue(val connId: Long) : PlayInput
@@ -275,8 +277,7 @@ internal class PlayReducer(config: EntitlementConfig) : ProviderReducer<PlayStat
         val failedInitial = lookup.initial && learnedNothing
         val losing = lostWith != null || fatalFailure != null || failedInitial
         if (!losing && lookup.initial) {
-            // An established connection ends an earlier "unavailable" unless this lookup said it again (Butler clears
-            // the flag once the initial refresh returns).
+            // An established connection ends an earlier "unavailable" unless this lookup said it again.
             next = next.copy(failStreak = 0, unavailable = next.unavailable && unavailableFailure != null, availabilitySeq = s.seq)
         }
 
@@ -392,8 +393,8 @@ internal class PlayReducer(config: EntitlementConfig) : ProviderReducer<PlayStat
             unavailable = state.unavailable,
             settled = state.settled,
             owned = owned.map { it.toHolding() },
-            // Pending payments come from everything retained (a failed type's snapshot, a dropped connection), like
-            // BlueMusic's cd1f1db3: the user must keep seeing why the buy buttons are locked. Grants nothing.
+            // Pending payments come from everything retained (a failed type's snapshot, a dropped connection): the
+            // user must keep seeing why the buy buttons are locked. Grants nothing.
             pending = retainedPurchases(state).filter { p ->
                 p.state == PurchaseState.PENDING && owned.none { it.token == p.token }
             }.map { it.toHolding() },
@@ -405,7 +406,7 @@ internal class PlayReducer(config: EntitlementConfig) : ProviderReducer<PlayStat
         const val INTERNAL_REQUEST = 0L
         private const val MAX_BACKOFF_MS = 300_000L
 
-        /** 2s, 8s, 32s, 128s, then 5 min: the current connect loop's schedule. */
+        /** 2s, 8s, 32s, 128s, then 5 min. */
         fun backoffMs(streak: Int): Long = if (streak >= 5) MAX_BACKOFF_MS else 2_000L shl (2 * (streak - 1))
     }
 }

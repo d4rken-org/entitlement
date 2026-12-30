@@ -22,7 +22,8 @@ import kotlin.coroutines.CoroutineContext
 interface FossEntitlements : ProDisplay, ProGate {
     /**
      * The sponsor-return unlock: stores a record unless one exists, readable or not. True if a record is stored
-     * afterwards, created now or kept; false if the record store failed, nothing changed and the caller may retry.
+     * afterwards, created now or kept. False if that couldn't be confirmed: the record store failed or didn't answer in
+     * time, and a record may or may not have been written. Calling again is safe: an existing record is kept.
      */
     suspend fun persistUpgrade(): Boolean
 

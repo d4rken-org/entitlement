@@ -92,7 +92,14 @@ internal val EntitlementView.isPro: Boolean get() = entitlement.isPro
 /** Records what the store reports; [onProState] stands in for the app's Pro-state history. */
 internal class TestHooks(private val onProState: (ProState) -> Unit = {}) : EntitlementHooks {
     val bugs = mutableListOf<Throwable>()
-    override fun log(priority: LogPriority, tag: String, message: () -> String) {}
+    val logs = mutableListOf<Pair<LogPriority, String>>()
+    override fun log(priority: LogPriority, tag: String, message: () -> String) {
+        logs += priority to message()
+    }
+
+    /** Everything the store handed to the app's logging and bug reporting, messages and causes included. */
+    fun reported(): String = (logs.map { it.second } + bugs.flatMap { generateSequence(it) { e -> e.cause }.map { e -> "$e" } })
+        .joinToString("\n")
     override fun reportBug(error: Throwable) {
         bugs += error
     }
