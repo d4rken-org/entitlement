@@ -67,7 +67,7 @@ class Engine<S>(private val policy: Policy, private val provider: ProviderReduce
             replies.forEach {
                 effects += Effect.Reply(
                     it.requestId,
-                    LookupReport(view, it.isComplete, it.failure, it.confirmedProducts, it.pendingProducts),
+                    LookupReport(view, it.isComplete, it.failure, it.confirmedProducts, it.pendingProducts, it.detail),
                 )
             }
             return EngineStep(EngineState(policyState, providerState), effects)

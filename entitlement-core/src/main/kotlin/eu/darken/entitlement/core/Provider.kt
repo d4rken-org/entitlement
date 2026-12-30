@@ -87,6 +87,8 @@ data class ProviderReply(
     val failure: ProviderFailure?,
     val confirmedProducts: List<String> = emptyList(),
     val pendingProducts: List<String> = emptyList(),
+    /** A provider-specific answer to a provider-specific request (FOSS: `FossUnlockResult`). */
+    val detail: Any? = null,
 )
 
 data class ProviderStep<S>(
