@@ -264,6 +264,52 @@ class AckTest {
     }
 
     @Test
+    fun `a queued acknowledgement doesn't repeat what a sweep acknowledged after it was queued`() = runTest {
+        val port = FakePort(backgroundScope)
+        val gate = CompletableDeferred<Unit>()
+        var calls = 0
+        port.ackAnswer = {
+            if (calls++ == 0) gate.await()
+            PlayResult.OK
+        }
+        val iap = owned(IAP_ID, acknowledged = false)
+        val runner = runner(port)
+        runner.enqueue(unacked, 0L)
+        runner.enqueue(iap, 0L)
+        runCurrent()
+        val sweep = async { runner.sweep { report(unacked, iap) } }
+        runCurrent()
+        gate.complete(Unit)
+        assertEquals(AckSweepResult.COMPLETE, sweep.await())
+        runCurrent()
+        assertEquals(listOf(unacked.token, iap.token), port.acked) // the queued request for iap found it done
+    }
+
+    @Test
+    fun `requests skipped after BILLING_UNAVAILABLE arm the net for their own newest purchase`() = runTest {
+        val port = FakePort(backgroundScope)
+        port.ackAnswer = { PlayResult(Codes.BILLING_UNAVAILABLE) }
+        val scheduler = FakeScheduler()
+        val live = LiveConnection().apply { up(Connection(1L, port.newClient { _, _ -> })) }
+        val runner = AckRunner(backgroundScope, Inbox(), live, scheduler, Diagnostics(TestHooks()))
+        runner.enqueue(unacked, 0L, rescueFromMs = 100L)
+        runner.enqueue(owned(IAP_ID, acknowledged = false), 0L, rescueFromMs = 200L)
+        runCurrent()
+        assertEquals(1, port.acked.size)
+        assertEquals(listOf(100L + 3 * DAY, 200L + 3 * DAY), scheduler.rescues)
+    }
+
+    @Test
+    fun `the rescue deadline also counts a purchase whose acknowledgement is still running`(): Unit = with(Harness()) {
+        val newer = owned(SUB_ID, acknowledged = false, purchaseTime = 2_000L)
+        val older = owned(IAP_ID, acknowledged = false, purchaseTime = 1_000L)
+        ready(sub = listOf(newer)) // newer is now in flight
+        clear()
+        event(older, newer)
+        assertEquals(listOf(older.token to 2_000L), all<PlayEffect.Acknowledge>().map { it.purchase.token to it.rescueFromMs })
+    }
+
+    @Test
     fun `a sweep that can't get the lock in time says RETRY and leaves the lock usable`() = runTest {
         val port = FakePort(backgroundScope)
         var calls = 0

@@ -44,17 +44,23 @@ internal class LiveConnection {
     private val _current = MutableStateFlow<Connection?>(null)
     val current: StateFlow<Connection?> = _current
 
-    /** A connection declared dead never comes back, whatever order the threads run in. */
+    // up() and dead() run on the owner's, Play's and the acknowledgements' threads: serialized, a dead connection is
+    // never published, not even for a moment.
+    private val lock = Any()
+
+    /** A connection declared dead never comes back. */
     fun up(connection: Connection) {
-        if (connection.dead.get()) return
-        _current.value = connection
-        if (connection.dead.get()) _current.compareAndSet(connection, null)
+        synchronized(lock) {
+            if (!connection.dead.get()) _current.value = connection
+        }
     }
 
     /** Only [connection] itself: a replacement must not be dropped for its predecessor's death. */
     fun dead(connection: Connection) {
-        connection.dead.set(true)
-        _current.compareAndSet(connection, null)
+        synchronized(lock) {
+            connection.dead.set(true)
+            _current.compareAndSet(connection, null)
+        }
     }
 }
 

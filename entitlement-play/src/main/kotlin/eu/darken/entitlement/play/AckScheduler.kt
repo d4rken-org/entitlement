@@ -74,7 +74,8 @@ internal class WorkManagerAckScheduler(
         initialDelayMs = LAUNCH_DELAY_MS,
     )
 
-    // KEEP: a pending rescue already covers every unacknowledged purchase; once it completed, KEEP enqueues anew.
+    // KEEP: a pending rescue sweeps every unacknowledged purchase, though only until its own deadline, which a later
+    // purchase doesn't extend; once it completed, KEEP enqueues anew.
     override suspend fun armRescue(expiresAtMs: Long) = arm(
         name = "$appId.gplay.purchase-ack.rescue.v1",
         policy = ExistingWorkPolicy.KEEP,

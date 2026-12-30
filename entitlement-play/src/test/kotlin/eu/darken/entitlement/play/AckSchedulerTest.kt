@@ -130,6 +130,8 @@ class AckSchedulerTest {
     fun `an enqueue that throws reaches the caller`() = runTest {
         val scheduler = scheduler(RecordingEnqueuer(throws = IllegalStateException("WorkManager not initialized")))
         assertFailsWith<IllegalStateException> { scheduler.armRescue(now + 60_000L) }
+        assertFailsWith<IllegalStateException> { scheduler.armLaunchWatch() }
         assertFailsWith<IllegalStateException> { scheduler.armPeriodicSweep() }
+        assertFailsWith<IllegalStateException> { scheduler.disarmPeriodicSweep() }
     }
 }
