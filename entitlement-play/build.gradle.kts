@@ -40,6 +40,8 @@ kotlin {
 
 dependencies {
     api(project(":entitlement-core"))
+    implementation(libs.billing)
+    implementation(libs.work.runtime.ktx)
 
     testImplementation(kotlin("test-junit5"))
     testImplementation(libs.kotlinx.coroutines.test)

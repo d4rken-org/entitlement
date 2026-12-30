@@ -11,8 +11,13 @@ internal const val DAY = EntitlementConfig.DAY_MS
 
 internal val CONFIG = EntitlementConfig(listOf(ProProduct(SUB_ID, SUBSCRIPTION), ProProduct(IAP_ID, ONE_TIME)))
 
-internal fun owned(id: String, token: String = "t-$id", acknowledged: Boolean = true, autoRenewing: Boolean = false) =
-    Purchase(token, listOf(id), PurchaseState.PURCHASED, acknowledged = acknowledged, autoRenewing = autoRenewing)
+internal fun owned(
+    id: String,
+    token: String = "t-$id",
+    acknowledged: Boolean = true,
+    autoRenewing: Boolean = false,
+    purchaseTime: Long = 0L,
+) = Purchase(token, listOf(id), PurchaseState.PURCHASED, purchaseTime, acknowledged, autoRenewing)
 
 internal fun pending(id: String, token: String = "t-$id") = Purchase(token, listOf(id), PurchaseState.PENDING)
 
