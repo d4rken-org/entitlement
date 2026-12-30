@@ -264,7 +264,7 @@ class EntitlementStore<S>(
                 val wait = try {
                     at - clock()
                 } catch (e: Exception) {
-                    0L
+                    at - now
                 }
                 delay(wait.coerceAtLeast(0L) + 1L)
                 requestTick()
