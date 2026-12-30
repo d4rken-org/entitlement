@@ -4,9 +4,12 @@ import eu.darken.entitlement.ProDecision
 import eu.darken.entitlement.Source
 import eu.darken.entitlement.core.DAY
 import eu.darken.entitlement.core.FOSS_CONFIG
+import eu.darken.entitlement.core.Input
 import eu.darken.entitlement.core.TestHooks
 import eu.darken.entitlement.core.records
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runCurrent
@@ -104,5 +107,44 @@ class FossEntitlementsTest {
         runCurrent()
         assertIs<ProDecision.Granted>(store.decide())
         assertNull(store.snapshot().graceHintSinceMs)
+    }
+
+    @Test
+    fun `while an uncertain create is being reconciled, nothing is denied`() = runTest {
+        var stored: FossRecord = FossRecord.Absent
+        val reread = CompletableDeferred<Unit>()
+        var reads = 0
+        val entitlements = entitlements(
+            records(
+                read = { if (reads++ > 0) reread.await(); stored },
+                create = { at -> stored = FossRecord.Present(at); awaitCancellation() },
+            ),
+        )
+        assertFalse(entitlements.persistUpgrade())
+        val decision = async { entitlements.decide() }
+        runCurrent()
+        assertFalse(decision.isCompleted) // "no record" no longer holds, so the gate waits for the reread
+        reread.complete(Unit)
+        assertIs<ProDecision.Granted>(decision.await())
+    }
+
+    @Test
+    fun `a read that a create made obsolete neither counts nor ends the read that replaced it`() {
+        val reducer = FossReducer()
+        var s = reducer.reduce(FossState(), Input.Start, now).state // read 0 out
+        s = reducer.reduce(s, FossInput.Created(1L, null), now).state // read 1 out
+        s = reducer.reduce(s, FossInput.Read(0, FossRecord.Absent), now).state
+        assertTrue(s.reading)
+        assertFalse(s.status.settled)
+        assertTrue(reducer.reduce(s, Input.Foreground, now).effects.isEmpty())
+    }
+
+    @Test
+    fun `an unlock withdrawn before the store started is never created`() {
+        val reducer = FossReducer()
+        var s = reducer.reduce(FossState(), FossInput.Create(5L), now).state
+        s = reducer.reduce(s, Input.RefreshCancelled(5L), now).state
+        val effects = reducer.reduce(s, Input.Start, now).effects
+        assertEquals(listOf<Any>(FossEffect.ReadRecord(0L)), effects)
     }
 }
