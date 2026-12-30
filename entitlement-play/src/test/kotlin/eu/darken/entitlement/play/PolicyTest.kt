@@ -6,6 +6,7 @@ import eu.darken.entitlement.ProductType.ONE_TIME
 import eu.darken.entitlement.ProductType.SUBSCRIPTION
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertTrue
 
@@ -268,5 +269,18 @@ class PolicyTest {
         )
         expected.forEach { (code, outcome) -> assertEquals(outcome, PlayResult.classify(code), "code $code") }
         assertTrue(PlayResult(Codes.SERVICE_TIMEOUT).killsConnection)
+    }
+
+    @Test
+    fun `purchase tokens stay out of every printed input and effect`() {
+        val purchase = owned(SUB_ID, token = "SECRET-TOKEN", acknowledged = false)
+        val printed = listOf(
+            PlayInput.PurchasesUpdated(PlayResult.OK, listOf(purchase)),
+            PlayInput.QueryDone(1L, SUBSCRIPTION, TypeResult.Answered(listOf(purchase))),
+            PlayInput.AckFinished(purchase.token),
+            PlayEffect.Acknowledge(purchase),
+            purchase.toHolding(),
+        ).joinToString()
+        assertFalse("SECRET-TOKEN" in printed, printed)
     }
 }

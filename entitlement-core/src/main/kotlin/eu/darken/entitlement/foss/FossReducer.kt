@@ -40,6 +40,8 @@ internal data class FossState(
     val generation: Long = 0L,
     val failStreak: Int = 0,
     val status: ProviderStatus = ProviderStatus(localReady = false),
+    /** Creates asked for before [started]: they run once the policy has its history, so nothing races hydration. */
+    val waitingCreates: List<Long> = emptyList(),
 )
 
 /**
@@ -51,16 +53,31 @@ internal class FossReducer(private val unlockId: String = UNLOCK_ID) : ProviderR
     override fun initial() = FossState()
 
     override fun reduce(state: FossState, input: Input, now: Long): ProviderStep<FossState> = when (input) {
-        Input.Start -> if (state.started) ProviderStep(state) else read(state.copy(started = true))
+        Input.Start -> if (state.started) {
+            ProviderStep(state)
+        } else {
+            val step = read(state.copy(started = true, waitingCreates = emptyList()))
+            step.copy(effects = step.effects + state.waitingCreates.map { FossEffect.CreateIfAbsent(it, now) })
+        }
         Input.Foreground, FossInput.RetryDue -> if (!state.started || state.reading) ProviderStep(state) else read(state)
         is FossInput.Read -> if (input.generation < state.generation) {
             ProviderStep(state.copy(reading = false)) // issued before a create: it can't tell the truth any more
         } else {
             onRecord(state.copy(reading = false), input.record)
         }
-        is FossInput.Create -> ProviderStep(state, effects = listOf(FossEffect.CreateIfAbsent(input.requestId, now)))
+        is FossInput.Create -> if (state.started) {
+            ProviderStep(state, effects = listOf(FossEffect.CreateIfAbsent(input.requestId, now)))
+        } else {
+            ProviderStep(state.copy(waitingCreates = state.waitingCreates + input.requestId))
+        }
         is FossInput.Created -> {
-            val step = onRecord(state.copy(generation = state.generation + 1), input.record)
+            val bumped = state.copy(generation = state.generation + 1)
+            val step = if (input.record == null) {
+                // Failed or timed out: what is stored is unknown, so the current answer stays and a fresh read decides.
+                read(bumped)
+            } else {
+                onRecord(bumped, input.record)
+            }
             val unlocked = input.record is FossRecord.Present || input.record == FossRecord.Undecodable
             val reply = ProviderReply(
                 input.requestId,
@@ -70,6 +87,7 @@ internal class FossReducer(private val unlockId: String = UNLOCK_ID) : ProviderR
             )
             step.copy(replies = step.replies + reply)
         }
+        is Input.RefreshCancelled -> ProviderStep(state.copy(waitingCreates = state.waitingCreates - input.requestId))
         // There is nothing to restore from: answer with what is known.
         is Input.RefreshRequested -> ProviderStep(
             state,

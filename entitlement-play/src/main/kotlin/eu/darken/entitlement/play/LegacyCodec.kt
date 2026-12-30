@@ -5,8 +5,8 @@ import eu.darken.entitlement.core.RecordStorage
 import eu.darken.entitlement.core.Verdict
 
 /**
- * The four existing `settings_gplay` keys, as today's BillingCache reads them (0 / "" when absent):
- * `gplay.cache.lastProAt`, `gplay.cache.lastProSku`, `gplay.cache.lastAbsentAt`, `gplay.cache.proUnconfirmedAt`.
+ * The four legacy `settings_gplay` keys (0 / "" when absent): `gplay.cache.lastProAt`, `gplay.cache.lastProSku`,
+ * `gplay.cache.lastAbsentAt`, `gplay.cache.proUnconfirmedAt`.
  */
 internal data class LegacyKeys(
     val lastProAt: Long = 0L,
@@ -16,10 +16,9 @@ internal data class LegacyKeys(
 )
 
 /**
- * Stores the record in the legacy keys, so backups, rollbacks and today's reader all keep working.
- *
- * Today's reader: Pro history exists iff `lastProAt > 0 && lastAbsentAt < lastProAt`, and its window comes from
- * `lastProSku`. The encoder keeps that comparison equal to the verdict whatever the clock did:
+ * Stores the record in the legacy keys, so backups and rollbacks to app versions from before the library keep working.
+ * Those versions read Pro history as `lastProAt > 0 && lastAbsentAt < lastProAt`, with the window from `lastProSku`
+ * (reimplemented in LegacyCodecTest). The encoder keeps that comparison equal to the verdict whatever the clock did:
  *
  * | verdict          | lastProAt / lastProSku | lastAbsentAt                          |
  * |------------------|------------------------|---------------------------------------|
@@ -27,8 +26,7 @@ internal data class LegacyKeys(
  * | Absent(t)        | unchanged              | max(t, lastProAt), never below before |
  * | None             | unchanged              | unchanged                             |
  *
- * lastProAt survives an absence on purpose: it is the "this install once confirmed Pro" bit that the upgrade screen's
- * returning-buyer banner and the debug-log header read.
+ * lastProAt survives an absence on purpose: it is the "this install once confirmed Pro" bit (`everProAt`).
  */
 internal object LegacyCodec {
 

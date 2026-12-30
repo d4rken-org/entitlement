@@ -154,7 +154,7 @@ class ProvidersTest {
     data class ServerState(val lastRequest: Long = 0L, val status: ProviderStatus = ProviderStatus())
 
     /**
-     * A server that answers with a tier name (like Airplanes Live). It is the only Pro authority of its store, with its
+     * A server that answers with a tier name. It is the only Pro authority of its store, with its
      * own storage namespace; a real one also needs a driver with timeouts and its own purchase flow.
      */
     class ServerReducer : ProviderReducer<ServerState> {
@@ -170,7 +170,7 @@ class ProvidersTest {
                 val st = ProviderStatus(liveProducts = listOf(SERVER_PRO), settled = true)
                 ProviderStep(state.copy(status = st), listOf(ProviderUpdate(ProviderAnswer.Confirmed(listOf(SERVER_PRO), true), st)))
             } else {
-                // An unknown or free tier is free (the compact-settings spec's rule for Airplanes Live).
+                // An unknown or free tier is free.
                 val st = ProviderStatus(liveAbsent = true, settled = true)
                 ProviderStep(state.copy(status = st), listOf(ProviderUpdate(ProviderAnswer.Absent, st)))
             }

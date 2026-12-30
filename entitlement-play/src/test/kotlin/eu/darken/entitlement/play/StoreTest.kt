@@ -386,6 +386,7 @@ class StoreTest {
         store.start()
         runCurrent()
         assertTrue(hooks.bugs.isEmpty())
+        assertEquals(listOf(LogPriority.WARN), hooks.logs.map { it.first })
         broken = true
         store.snapshot()
         store.snapshot()

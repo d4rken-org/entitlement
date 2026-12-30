@@ -11,7 +11,7 @@ import kotlin.test.assertIs
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
-/** Counterexamples from the independent plan review, against the pure reducer. */
+/** Lookup and connection races, history recovery and held confirmations, against the pure reducer. */
 class ReviewFindingsTest {
 
     @Test
@@ -217,7 +217,7 @@ class ReviewFindingsTest {
         assertEquals(1, all<PlayEffect.StartQueries>().size)
     }
 
-    // ---- review of the policy/provider split ----
+    // ---- the policy/provider contract ----
 
     @Test
     fun `a partial confirmation while the history is unreadable doesn't overwrite a stored one-time class`() {
@@ -239,6 +239,27 @@ class ReviewFindingsTest {
             assertEquals(Verdict.Confirmed(now, SUB_ID), all<Effect.Persist>().single().record.verdict)
         }
     }
+
+    @Test
+    fun `once the history read is given up on, a later partial confirmation is written`(): Unit = with(Harness()) {
+        feed(Input.Hydrated(Record(), readFailed = true))
+        feed(Input.HistoryUnrecoverable)
+        up()
+        fail(ONE_TIME, NET)
+        answer(SUBSCRIPTION, owned(SUB_ID))
+        assertEquals(Verdict.Confirmed(now, SUB_ID), all<Effect.Persist>().single().record.verdict)
+    }
+
+    @Test
+    fun `after a complete answer, a recovered history doesn't lend its one-time class to a later purchase`(): Unit =
+        with(Harness()) {
+            feed(Input.Hydrated(Record(), readFailed = true))
+            ready() // complete, no purchase: the stored history is spent
+            event(owned(SUB_ID))
+            feed(Input.HistoryRecovered(confirmedAt(now - DAY, IAP_ID)))
+            assertEquals(Verdict.Confirmed(now, SUB_ID), record.verdict)
+            assertEquals(Verdict.Confirmed(now, SUB_ID), all<Effect.Persist>().last().record.verdict)
+        }
 
     @Test
     fun `restore reports what its own lookup found, even if the connection dropped right after`(): Unit = with(Harness()) {

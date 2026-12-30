@@ -12,6 +12,8 @@ import eu.darken.entitlement.ProGate
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.BufferOverflow
@@ -20,6 +22,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.receiveAsFlow
@@ -27,6 +30,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.plus
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.CoroutineContext
 
@@ -75,13 +79,11 @@ class EntitlementStore<S>(
     private var state = engine.initial()
     private val _view = MutableStateFlow(engine.derive(state, clock()))
 
-    override val views: StateFlow<EntitlementView> = _view
+    override val views: StateFlow<EntitlementView> = _view.asStateFlow()
 
-    @Volatile
-    private var tickPending = false
-
-    @Volatile
-    private var deriveFailureReported = false
+    private val started = AtomicBoolean(false)
+    private val tickPending = AtomicBoolean(false)
+    private val deriveFailureReported = AtomicBoolean(false)
 
     private val _outward = Channel<OutwardEvent>(capacity = 16, onBufferOverflow = BufferOverflow.DROP_OLDEST)
 
@@ -96,8 +98,10 @@ class EntitlementStore<S>(
 
     private val replies = ConcurrentHashMap<Long, CompletableDeferred<LookupReport>>()
     private val requestIds = AtomicLong(1L)
+    // Owner-confined: only the inbox coroutine touches these.
     private var tickJob: Job? = null
     private var reducerFailureReported = false
+    private var ownerFailureReported = false
 
     /** Thread-safe, never suspends: provider callbacks post synchronously, in the order the provider delivered them. */
     fun post(input: Input) {
@@ -106,12 +110,12 @@ class EntitlementStore<S>(
 
     /** At most one correction tick in the inbox, however many readers notice a stale publication. */
     private fun requestTick() {
-        if (tickPending) return
-        tickPending = true
-        post(Input.Tick)
+        if (tickPending.compareAndSet(false, true)) post(Input.Tick)
     }
 
+    /** Starts the owner. Once: a second call does nothing, so there is never more than one owner. */
     fun start() {
+        if (!started.compareAndSet(false, true)) return
         scope.launch {
             // Hourly: the policy decides whether a re-check is due, so it happens within an hour of falling due.
             while (true) {
@@ -121,28 +125,16 @@ class EntitlementStore<S>(
         }
         scope.launch {
             for (input in inbox) {
-                if (input == Input.Tick) tickPending = false
-                val now = clock()
-                val step = try {
-                    engine.reduce(state, input, now)
-                } catch (e: CancellationException) {
-                    throw e
+                if (input == Input.Tick) tickPending.set(false)
+                // Nothing in here suspends, so an exception, even a CancellationException, is a defect, not this
+                // coroutine being cancelled: report it and take the next input.
+                try {
+                    process(input)
                 } catch (e: Exception) {
-                    if (!reducerFailureReported) {
-                        reducerFailureReported = true
-                        reportBug("reducer failed on $input", e)
-                    }
-                    engine.recover(state, now)
-                }
-                state = step.state
-                publish()
-                step.effects.forEach { effect ->
-                    try {
-                        run(effect)
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        reportBug("effect $effect failed", e)
+                    // The input is dropped and the state stays as it was; its caller, if any, runs into its timeout.
+                    if (!ownerFailureReported) {
+                        ownerFailureReported = true
+                        reportBug("owner failed on ${input.name}", e)
                     }
                 }
             }
@@ -166,6 +158,29 @@ class EntitlementStore<S>(
                 return@launch
             }
             post(Input.HistoryUnrecoverable)
+        }
+    }
+
+    private fun process(input: Input) {
+        val now = clock()
+        val step = try {
+            engine.reduce(state, input, now)
+        } catch (e: Exception) {
+            if (!reducerFailureReported) {
+                reducerFailureReported = true
+                reportBug("reducer failed on ${input.name}", e)
+            }
+            engine.recover(state, now)
+        }
+        state = step.state
+        // Derived at the same instant as the replies in this step, so a reply and the publication can't disagree.
+        publish(now)
+        step.effects.forEach { effect ->
+            try {
+                run(effect)
+            } catch (e: Exception) {
+                reportBug("effect ${effect.name} failed", e)
+            }
         }
     }
 
@@ -234,9 +249,9 @@ class EntitlementStore<S>(
         }
     }
 
-    private fun publish() {
+    private fun publish(now: Long) {
         val v = try {
-            engine.derive(state, clock())
+            engine.derive(state, now)
         } catch (e: Exception) {
             reportDeriveFailure(e)
             return
@@ -244,8 +259,9 @@ class EntitlementStore<S>(
         _view.value = v
         tickJob?.cancel()
         v.wakeAt?.let { at ->
+            val wait = (at - now).coerceAtLeast(0L) + 1L
             tickJob = scope.launch {
-                delay((at - clock()).coerceAtLeast(0L) + 1L)
+                delay(wait)
                 post(Input.Tick)
             }
         }
@@ -269,33 +285,35 @@ class EntitlementStore<S>(
                 driver.run(effect, state.provider, ::post, scope, attemptFn)
             }
             else -> if (!driver.run(effect, state.provider, ::post, scope, attemptFn)) {
-                reportBug("unhandled $effect", IllegalStateException("no driver for $effect"))
+                reportBug("unhandled ${effect.name}", IllegalStateException("no driver for ${effect.name}"))
             }
         }
     }
 
     /**
-     * Runs [block]; an exception (not cancellation) becomes null and is logged. Storage and provider calls fail for
-     * reasons outside the app (I/O, a dead binder), so they are not bugs.
+     * Runs [block]; an exception becomes null and is logged. Storage and provider calls fail for reasons outside the
+     * app (I/O, a dead binder), so they are not bugs. A CancellationException counts as a failure too unless this
+     * coroutine itself was cancelled: a storage's own timeout or a cancelled deferred must not end the operation
+     * without a report. Only the exception's class is logged; its message comes from code outside the library.
      */
     private suspend fun <T> attempt(block: suspend () -> T): T? = try {
         block()
     } catch (e: CancellationException) {
-        throw e
+        currentCoroutineContext().ensureActive()
+        log(LogPriority.WARN) { "operation cancelled: ${e::class.java.name}" }
+        null
     } catch (e: Exception) {
-        log(LogPriority.WARN) { "operation failed: $e" }
+        log(LogPriority.WARN) { "operation failed: ${e::class.java.name}" }
         null
     }
 
     private fun reportDeriveFailure(e: Exception) {
-        if (deriveFailureReported) return
-        deriveFailureReported = true
-        reportBug("derive failed", e)
+        if (deriveFailureReported.compareAndSet(false, true)) reportBug("derive failed", e)
     }
 
-    /** Diagnostics must never take the owner down. */
+    /** Diagnostics must never take the owner down. [what] names types only: inputs and effects carry purchase tokens. */
     private fun reportBug(what: String, e: Throwable) {
-        log(LogPriority.ERROR) { "$what: $e" }
+        log(LogPriority.ERROR) { "$what: ${e::class.java.name}" }
         try {
             hooks.reportBug(IllegalStateException("entitlement: $what", e))
         } catch (_: Exception) {
@@ -313,6 +331,8 @@ class EntitlementStore<S>(
         const val TAG = "Entitlement"
         val LOADING = Entitlement.Free(FreeBasis.Loading)
         const val TICK_MS = 60 * 60 * 1000L
+
+        val Any.name: String get() = this::class.java.name
 
         /** When the published answer changes by itself (grace running out). */
         val EntitlementView.wakeAt: Long?

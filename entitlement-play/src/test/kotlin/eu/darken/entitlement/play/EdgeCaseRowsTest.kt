@@ -10,7 +10,7 @@ import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertTrue
 
-/** One test per row of inputs/billing-edge-cases.md, against the pure reducer. */
+/** Ordering and lifecycle edge cases, numbered as in the billing redesign's edge-case table, against the pure reducer. */
 class EdgeCaseRowsTest {
 
     @Test
