@@ -59,28 +59,24 @@ internal class PlayStack(
 
     fun start() {
         store.start()
-        if (config.periodicAckSweep) {
-            ownScope.launch {
-                try {
-                    scheduler.armPeriodicSweep()
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    diagnostics.log(LogPriority.WARN) { "arming the periodic ack sweep failed: ${e::class.java.name}" }
-                }
+        ownScope.launch {
+            try {
+                if (config.periodicAckSweep) scheduler.armPeriodicSweep() else scheduler.disarmPeriodicSweep()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                diagnostics.log(LogPriority.WARN) { "setting up the periodic ack sweep failed: ${e::class.java.name}" }
             }
         }
     }
 
     /** The worker's sweep: COMPLETE only once every unacknowledged purchase of a fresh lookup was acknowledged. */
-    suspend fun ensureAllAcknowledged(): AckSweepResult = acks.sweep { store.refresh(SWEEP_REFRESH_TIMEOUT_MS) }
+    suspend fun ensureAllAcknowledged(): AckSweepResult = acks.sweep { store.refresh(sweepRefreshTimeoutMs) }
 
     /** One run of the app's ack worker. */
     suspend fun runAckWork(input: Data, runAttemptCount: Int): ListenableWorker.Result =
         AckWork.run(input, runAttemptCount, clock) { ensureAllAcknowledged() }
 
-    private companion object {
-        /** A connection setup plus both queries, at their own bounds. */
-        const val SWEEP_REFRESH_TIMEOUT_MS = 90_000L
-    }
+    /** A connection setup, then a lookup that may have to wait for one already running. */
+    private val sweepRefreshTimeoutMs = timings.setupMs + 2 * timings.queryMs
 }

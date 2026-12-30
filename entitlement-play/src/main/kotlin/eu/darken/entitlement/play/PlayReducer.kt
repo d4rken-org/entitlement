@@ -38,7 +38,8 @@ internal sealed interface PlayEffect : Effect {
     data class Disconnect(val connId: Long) : PlayEffect
     data class StartQueries(val lookupId: Long) : PlayEffect
     data class ScheduleReconnect(val connId: Long, val delayMs: Long) : PlayEffect
-    data class Acknowledge(val purchase: Purchase) : PlayEffect
+    /** [rescueFromMs]: the newest purchase time of this sighting, so the safety net's deadline covers all of it. */
+    data class Acknowledge(val purchase: Purchase, val rescueFromMs: Long = purchase.purchaseTime) : PlayEffect
     /** How a payment attempt ended (non-OK onPurchasesUpdated), for the purchase flow. Not an entitlement fact. */
     data class PurchaseFlowResult(val result: PlayResult) : PlayEffect, OutwardEvent
 }
@@ -371,9 +372,10 @@ internal class PlayReducer(config: EntitlementConfig) : ProviderReducer<PlayStat
 
     private fun acknowledge(s: PlayState, seen: List<Purchase>, o: Out): PlayState {
         // Re-fires on every fresh sighting of an unacknowledged purchase: Purchase.isAcknowledged stays stale until a
-        // requery, re-acking is a no-op at Play, and a missed ack is refunded after 3 days.
+        // requery, and re-acking is a no-op at Play.
         val need = seen.filter { it.isOwned && !it.acknowledged && it.token !in s.ackInFlight }.distinctBy { it.token }
-        need.forEach { o.fx += PlayEffect.Acknowledge(it) }
+        val newest = need.maxOfOrNull { it.purchaseTime } ?: 0L
+        need.forEach { o.fx += PlayEffect.Acknowledge(it, rescueFromMs = newest) }
         return s.copy(ackInFlight = s.ackInFlight + need.map { it.token })
     }
 

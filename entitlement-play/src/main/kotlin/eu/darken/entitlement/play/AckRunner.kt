@@ -15,8 +15,10 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withTimeoutOrNull
+import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.resume
 
 /**
@@ -32,7 +34,7 @@ internal class AckRunner(
     private val diagnostics: Diagnostics,
     private val timings: PlayTimings = PlayTimings(),
 ) {
-    private class Request(val purchase: Purchase, val startSeq: Long)
+    private class Request(val purchase: Purchase, val startSeq: Long, val rescueFromMs: Long)
 
     private enum class Result { ACKNOWLEDGED, TRANSIENT, UNAVAILABLE, PERMANENT }
 
@@ -43,16 +45,22 @@ internal class AckRunner(
 
     private val requests = Channel<Request>(Channel.UNLIMITED)
     private val lock = Mutex()
-    private val reportedPermanent: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
+    // Not ConcurrentHashMap.newKeySet(): that is API 24, and minSdk is 23.
+    private val reportedPermanent: MutableSet<String> = Collections.newSetFromMap(ConcurrentHashMap())
     private val redrivePending = AtomicBoolean(false)
+
+    /** When each token was last acknowledged, on [ackClock]: a sweep counts an acknowledgement newer than its start. */
+    private val acknowledgedAt = ConcurrentHashMap<String, Long>()
+    private val ackClock = AtomicLong(0L)
 
     init {
         scope.launch { for (request in requests) process(request) }
     }
 
     /** From the owner, for an owned purchase Play still lists as unacknowledged. */
-    fun enqueue(purchase: Purchase, startSeq: Long) {
-        requests.trySend(Request(purchase, startSeq))
+    fun enqueue(purchase: Purchase, startSeq: Long, rescueFromMs: Long = purchase.purchaseTime) {
+        requests.trySend(Request(purchase, startSeq, rescueFromMs))
     }
 
     private suspend fun process(request: Request) {
@@ -60,7 +68,7 @@ internal class AckRunner(
         try {
             lock.lock()
             try {
-                armRescue(listOf(request.purchase))
+                armRescue(request.rescueFromMs)
                 result = acknowledge(request.purchase, request.startSeq)
             } finally {
                 lock.unlock()
@@ -68,41 +76,59 @@ internal class AckRunner(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            diagnostics.bug(IllegalStateException("acknowledgement failed unexpectedly", e))
+            diagnostics.bug(sanitized("acknowledgement failed unexpectedly", e))
         } finally {
             inbox.post(PlayInput.AckFinished(request.purchase.token, acknowledged = result == Result.ACKNOWLEDGED))
         }
         if (result == Result.UNAVAILABLE) {
-            // Billing is off on this device for now: everything queued behind it would fail the same way.
-            while (true) {
-                val skipped = requests.tryReceive().getOrNull() ?: break
-                inbox.post(PlayInput.AckFinished(skipped.purchase.token))
-            }
+            // Billing is off on this device for now: everything queued behind it would fail the same way. The net
+            // still covers them.
+            val skipped = generateSequence { requests.tryReceive().getOrNull() }.toList()
+            skipped.forEach { inbox.post(PlayInput.AckFinished(it.purchase.token)) }
+            skipped.maxOfOrNull { it.rescueFromMs }?.let { armRescue(it) }
         }
         if (result == Result.TRANSIENT || result == Result.UNAVAILABLE) scheduleRedrive()
     }
 
     /**
-     * The worker's sweep: a fresh lookup, then every unacknowledged purchase it saw, acknowledged here and now, after
-     * whatever acknowledgement is already running. COMPLETE only if all of them were acknowledged.
+     * The worker's sweep: a fresh lookup, then every unacknowledged purchase it saw, acknowledged here and now unless
+     * an acknowledgement that ran after the sweep began already succeeded. COMPLETE only if all of them were
+     * acknowledged. Never throws but for cancellation: a defect is reported and the worker retries.
      */
-    suspend fun sweep(refresh: suspend () -> LookupReport?): AckSweepResult {
+    suspend fun sweep(refresh: suspend () -> LookupReport?): AckSweepResult = try {
+        sweepOnce(refresh)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        diagnostics.bug(sanitized("ack sweep failed unexpectedly", e))
+        AckSweepResult.RETRY
+    }
+
+    private suspend fun sweepOnce(refresh: suspend () -> LookupReport?): AckSweepResult {
+        val startedAt = ackClock.get()
         val report = refresh() ?: return AckSweepResult.RETRY
         val candidates = report.detail as? AckCandidates
-        // A running acknowledgement holds the lock; one that doesn't finish in time leaves the outcome open.
-        withTimeoutOrNull(timings.sweepLockWaitMs) { lock.lock() } ?: return AckSweepResult.RETRY
+        // A running acknowledgement holds the lock; one that doesn't finish in time leaves the outcome open. The
+        // timeout can fire after lock() returned, so ownership is tracked and released outside the timed block.
+        var locked = false
         val results = try {
+            withTimeoutOrNull(timings.sweepLockWaitMs) {
+                lock.lock()
+                locked = true
+            }
+            if (!locked) return AckSweepResult.RETRY
             val purchases = candidates?.purchases.orEmpty()
-            armRescue(purchases)
+            purchases.maxOfOrNull { it.purchaseTime }?.let { armRescue(it) }
             val results = mutableListOf<Result>()
             for (purchase in purchases) {
-                val result = acknowledge(purchase, candidates?.seq ?: 0L)
+                val done = (acknowledgedAt[purchase.token] ?: Long.MIN_VALUE) > startedAt
+                val result = if (done) Result.ACKNOWLEDGED else acknowledge(purchase, candidates?.seq ?: 0L)
                 results += result
                 if (result == Result.UNAVAILABLE) break
             }
             results
         } finally {
-            lock.unlock()
+            if (locked) lock.unlock()
         }
         return when {
             !report.isComplete || results.any { it == Result.TRANSIENT || it == Result.UNAVAILABLE } -> AckSweepResult.RETRY
@@ -114,6 +140,7 @@ internal class AckRunner(
     private suspend fun acknowledge(purchase: Purchase, startSeq: Long): Result {
         for (attempt in 1..timings.ackAttempts) {
             val result = attempt(purchase, startSeq)
+            if (result == Result.ACKNOWLEDGED) acknowledgedAt[purchase.token] = ackClock.incrementAndGet()
             if (result != Result.TRANSIENT) return result
             if (attempt < timings.ackAttempts) delay(timings.ackRetryBaseMs * attempt)
         }
@@ -135,7 +162,7 @@ internal class AckRunner(
             }
             // Not a Play answer: a defect in the edge. Retrying won't change it; the next sighting tries again.
             is Call.Threw -> {
-                reportPermanent(purchase, IllegalStateException("acknowledgePurchase threw", call.error))
+                reportPermanent(purchase, sanitized("acknowledgePurchase threw", call.error))
                 Result.PERMANENT
             }
             is Call.Answered -> onAnswer(purchase, startSeq, call)
@@ -165,20 +192,21 @@ internal class AckRunner(
     }
 
     private suspend fun call(connection: Connection, token: String): Call = suspendCancellableCoroutine { cont ->
+        // The callback and a throw can race on different threads; the first one answers.
+        val answered = AtomicBoolean(false)
         try {
             connection.client.acknowledge(token) { result ->
-                if (cont.isActive) cont.resume(Call.Answered(result, connection))
+                if (answered.compareAndSet(false, true)) cont.resume(Call.Answered(result, connection))
             }
         } catch (e: Exception) {
-            if (cont.isActive) cont.resume(Call.Threw(e))
+            if (answered.compareAndSet(false, true)) cont.resume(Call.Threw(e))
         }
     }
 
     /** Before the first attempt: if the process dies during the attempts, the worker still acknowledges in time. */
-    private suspend fun armRescue(purchases: List<Purchase>) {
-        if (purchases.isEmpty()) return
+    private suspend fun armRescue(newestPurchaseMs: Long) {
         try {
-            scheduler.armRescue(purchases.maxOf { it.purchaseTime } + WorkManagerAckScheduler.ACK_DEADLINE_MS)
+            scheduler.armRescue(newestPurchaseMs + WorkManagerAckScheduler.ACK_DEADLINE_MS)
         } catch (e: CancellationException) {
             currentCoroutineContext().ensureActive()
             diagnostics.log(LogPriority.WARN) { "arming the ack rescue was cancelled" }
@@ -201,5 +229,11 @@ internal class AckRunner(
             redrivePending.set(false)
             inbox.post(PlayInput.AckRedrive)
         }
+    }
+
+    private companion object {
+        /** The cause's class and stack, not its message or cause chain: those come from code outside the library. */
+        fun sanitized(what: String, e: Exception) =
+            IllegalStateException("$what: ${e::class.java.name}").apply { stackTrace = e.stackTrace }
     }
 }

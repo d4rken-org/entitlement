@@ -7,7 +7,7 @@ kotlin-floor = "2.2.10"
 coroutines = "1.10.2"
 junit = "6.1.0"
 billing = "8.3.0"
-# The lowest with ExistingPeriodicWorkPolicy.UPDATE (the periodic ack sweep); apps on newer versions resolve theirs.
+# ExistingPeriodicWorkPolicy.UPDATE (the periodic ack sweep) needs 2.8.0+; apps on newer versions resolve theirs.
 work = "2.8.1"
 
 [libraries]

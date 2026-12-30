@@ -120,6 +120,7 @@ internal class FakeScheduler(var events: MutableList<String> = mutableListOf()) 
     val rescues = mutableListOf<Long>()
     var launches = 0
     var periodic = 0
+    var disarmed = 0
     var fail: Exception? = null
     var hang = false
 
@@ -136,6 +137,11 @@ internal class FakeScheduler(var events: MutableList<String> = mutableListOf()) 
 
     override suspend fun armPeriodicSweep() {
         periodic++
+        behave()
+    }
+
+    override suspend fun disarmPeriodicSweep() {
+        disarmed++
         behave()
     }
 
@@ -158,7 +164,7 @@ internal fun playStack(
     timings: PlayTimings = PlayTimings(),
 ) = PlayStack(scope, config, port, storage, clock, hooks, scheduler, timings, dispatcher = dispatcher)
 
-/** As before the edge existed: tests that only need the store. */
+/** The store alone, for tests that don't look at acknowledgements. */
 internal fun playStore(
     scope: CoroutineScope,
     config: EntitlementConfig,
