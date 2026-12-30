@@ -34,7 +34,7 @@ internal class AckRunner(
     private val diagnostics: Diagnostics,
     private val timings: PlayTimings = PlayTimings(),
 ) {
-    private class Request(val purchase: Purchase, val startSeq: Long, val rescueFromMs: Long)
+    private class Request(val purchase: Purchase, val startSeq: Long, val rescueFromMs: Long, val enqueuedAt: Long)
 
     private enum class Result { ACKNOWLEDGED, TRANSIENT, UNAVAILABLE, PERMANENT }
 
@@ -60,7 +60,7 @@ internal class AckRunner(
 
     /** From the owner, for an owned purchase Play still lists as unacknowledged. */
     fun enqueue(purchase: Purchase, startSeq: Long, rescueFromMs: Long = purchase.purchaseTime) {
-        requests.trySend(Request(purchase, startSeq, rescueFromMs))
+        requests.trySend(Request(purchase, startSeq, rescueFromMs, ackClock.get()))
     }
 
     private suspend fun process(request: Request) {
@@ -69,7 +69,13 @@ internal class AckRunner(
             lock.lock()
             try {
                 armRescue(request.rescueFromMs)
-                result = acknowledge(request.purchase, request.startSeq)
+                // A sweep acknowledged it after this request was made: nothing left to do. An older success doesn't
+                // count: a fresh sighting that still lists the purchase unacknowledged acknowledges again.
+                result = if (acknowledgedSince(request.purchase, request.enqueuedAt)) {
+                    Result.ACKNOWLEDGED
+                } else {
+                    acknowledge(request.purchase, request.startSeq)
+                }
             } finally {
                 lock.unlock()
             }
@@ -115,13 +121,12 @@ internal class AckRunner(
             withTimeoutOrNull(timings.sweepLockWaitMs) {
                 lock.lock()
                 locked = true
-            }
-            if (!locked) return AckSweepResult.RETRY
+            } ?: return AckSweepResult.RETRY
             val purchases = candidates?.purchases.orEmpty()
             purchases.maxOfOrNull { it.purchaseTime }?.let { armRescue(it) }
             val results = mutableListOf<Result>()
             for (purchase in purchases) {
-                val done = (acknowledgedAt[purchase.token] ?: Long.MIN_VALUE) > startedAt
+                val done = acknowledgedSince(purchase, startedAt)
                 val result = if (done) Result.ACKNOWLEDGED else acknowledge(purchase, candidates?.seq ?: 0L)
                 results += result
                 if (result == Result.UNAVAILABLE) break
@@ -136,6 +141,8 @@ internal class AckRunner(
             else -> AckSweepResult.COMPLETE
         }
     }
+
+    private fun acknowledgedSince(purchase: Purchase, clock: Long) = (acknowledgedAt[purchase.token] ?: Long.MIN_VALUE) > clock
 
     private suspend fun acknowledge(purchase: Purchase, startSeq: Long): Result {
         for (attempt in 1..timings.ackAttempts) {
