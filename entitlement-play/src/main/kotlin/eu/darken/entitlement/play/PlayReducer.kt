@@ -1,0 +1,413 @@
+package eu.darken.entitlement.play
+
+import eu.darken.entitlement.EntitlementConfig
+import eu.darken.entitlement.ProductType
+import eu.darken.entitlement.core.Effect
+import eu.darken.entitlement.core.Input
+import eu.darken.entitlement.core.OutwardEvent
+import eu.darken.entitlement.core.Outcome
+import eu.darken.entitlement.core.ProviderAnswer
+import eu.darken.entitlement.core.ProviderReducer
+import eu.darken.entitlement.core.ProviderReply
+import eu.darken.entitlement.core.ProviderStatus
+import eu.darken.entitlement.core.ProviderStep
+import eu.darken.entitlement.core.ProviderUpdate
+
+/** Play's inputs: BillingClient callbacks and results of the driver's calls. */
+internal sealed interface PlayInput : Input {
+    data class ConnectionUp(val connId: Long) : PlayInput
+    data class ConnectionLost(val connId: Long, val result: PlayResult) : PlayInput
+    data class QueryDone(val lookupId: Long, val type: ProductType, val result: TypeResult) : PlayInput
+    data class PurchasesUpdated(val result: PlayResult, val purchases: List<Purchase>) : PlayInput
+    /** A non-query call (ack, product details, launch) on connection [connId], started at [startSeq], came back non-OK. */
+    data class ActionFailed(val result: PlayResult, val startSeq: Long, val connId: Long) : PlayInput
+    data class AckFinished(val token: String) : PlayInput
+    /** Someone wants billing now: cut a pending reconnect backoff short. */
+    data object Demand : PlayInput
+    data class ReconnectDue(val connId: Long) : PlayInput
+}
+
+internal sealed interface PlayEffect : Effect {
+    data class Connect(val connId: Long) : PlayEffect
+    data class Disconnect(val connId: Long) : PlayEffect
+    data class StartQueries(val lookupId: Long) : PlayEffect
+    data class ScheduleReconnect(val connId: Long, val delayMs: Long) : PlayEffect
+    data class Acknowledge(val purchase: Purchase) : PlayEffect
+    /** How a payment attempt ended (non-OK onPurchasesUpdated), for the purchase flow. Not an entitlement fact. */
+    data class PurchaseFlowResult(val result: PlayResult) : PlayEffect, OutwardEvent
+}
+
+internal sealed interface TypeResult {
+    data class Answered(val purchases: List<Purchase>) : TypeResult
+    data class Failed(val result: PlayResult) : TypeResult
+}
+
+internal data class EventEntry(val purchase: Purchase, val seq: Long, val type: ProductType?)
+
+internal data class Lookup(
+    val id: Long,
+    val connId: Long,
+    val startSeq: Long,
+    val initial: Boolean,
+    val results: Map<ProductType, TypeResult> = emptyMap(),
+    val waiters: List<Long> = emptyList(),
+)
+
+/** The latest finished lookup: which product types answered, and why the others didn't. */
+internal data class LastLookup(
+    val connId: Long,
+    val startSeq: Long,
+    val answered: Set<ProductType>,
+    val failure: PlayResult?,
+) {
+    val isComplete: Boolean get() = answered.size == ProductType.entries.size
+}
+
+/** Play's own state: connection, lookups, purchase events, acknowledgements. No Pro rules live here. */
+internal data class PlayState(
+    val seq: Long = 0L,
+    val started: Boolean = false,
+    val connId: Long = 0L,
+    val connUp: Boolean = false,
+    val upSinceSeq: Long = 0L,
+    val failStreak: Int = 0,
+    val reconnectPending: Boolean = false,
+    val snapshots: Map<ProductType, List<Purchase>> = emptyMap(),
+    val events: List<EventEntry> = emptyList(),
+    val lastLookup: LastLookup? = null,
+    val lookup: Lookup? = null,
+    val nextLookupId: Long = 1L,
+    val queuedRequests: List<Long> = emptyList(),
+    val unavailable: Boolean = false,
+    /** Seq of the lookup or connection result that last decided [unavailable]. Older calls can't override it. */
+    val availabilitySeq: Long = 0L,
+    /** A Play round trip finished (answer or failure) in this process. */
+    val settled: Boolean = false,
+    val ackInFlight: Set<String> = emptySet(),
+)
+
+/**
+ * The Play adapter's pure part. It turns BillingClient callbacks into [ProviderAnswer]s for the policy core and keeps
+ * Play's quirks to itself: two product types queried separately, purchase events racing queries, connection ids,
+ * acknowledgements.
+ */
+internal class PlayReducer(config: EntitlementConfig) : ProviderReducer<PlayState> {
+
+    /** Which of Play's two product types each known Pro product is. */
+    private val types: Map<String, ProductType> = config.products.associate { it.id to it.type }
+
+    private fun typeOf(productId: String): ProductType? = types[productId]
+
+    private fun typeOf(purchase: Purchase): ProductType? = purchase.productIds.firstNotNullOfOrNull { types[it] }
+
+    private fun isKnown(purchase: Purchase): Boolean = typeOf(purchase) != null
+
+    private class Out {
+        val fx = mutableListOf<Effect>()
+        val updates = mutableListOf<ProviderUpdate>()
+        val replies = mutableListOf<ProviderReply>()
+    }
+
+    override fun initial() = PlayState()
+
+    override fun reduce(state: PlayState, input: Input, now: Long): ProviderStep<PlayState> {
+        val s = state.copy(seq = state.seq + 1)
+        val o = Out()
+        val next = when (input) {
+            Input.Start -> if (s.started) s else connect(s.copy(started = true), o)
+            is PlayInput.ConnectionUp -> onConnectionUp(s, input, o)
+            is PlayInput.ConnectionLost -> onConnectionLost(s, input.connId, input.result, o)
+            is PlayInput.QueryDone -> onQueryDone(s, input, o)
+            is PlayInput.PurchasesUpdated -> onPurchasesUpdated(s, input, o)
+            is PlayInput.ActionFailed -> onActionFailed(s, input, o)
+            is PlayInput.AckFinished -> s.copy(ackInFlight = s.ackInFlight - input.token)
+            is Input.RefreshRequested -> onRefreshRequested(s, input.requestId, o)
+            is Input.RefreshCancelled -> s.copy(
+                queuedRequests = s.queuedRequests - input.requestId,
+                lookup = s.lookup?.let { it.copy(waiters = it.waiters - input.requestId) },
+            )
+            PlayInput.Demand -> onDemand(s, o)
+            Input.Foreground -> onForeground(s, o)
+            // Only the timer of the latest failure counts: an older one must not cut the current backoff short.
+            is PlayInput.ReconnectDue -> if (s.reconnectPending && input.connId == s.connId) connect(s, o) else s
+            else -> state
+        }
+        return ProviderStep(next, o.updates, o.fx, o.replies)
+    }
+
+    /** After a reducer failure (a bug): drop the lookup, answer its waiters, reconnect. Events stay. */
+    override fun recover(state: PlayState, now: Long): ProviderStep<PlayState> {
+        val o = Out()
+        val s = state.copy(seq = state.seq + 1)
+        val abandoned = s.lookup
+        var next = s.copy(lookup = null)
+        if (next.connUp) next = markLost(next, PlayResult(Codes.ERROR, "reducer failure"), o)
+        abandoned?.waiters?.forEach { o.replies += ProviderReply(it, false, null) }
+        return ProviderStep(next, o.updates, o.fx, o.replies)
+    }
+
+    private fun report(s: PlayState, answer: ProviderAnswer?, o: Out) {
+        o.updates += ProviderUpdate(answer, status(s))
+    }
+
+    // ---- lifecycle ----
+
+    private fun connect(s: PlayState, o: Out): PlayState {
+        val id = s.connId + 1
+        o.fx += PlayEffect.Connect(id)
+        return s.copy(connId = id, connUp = false, reconnectPending = false)
+    }
+
+    private fun onConnectionUp(s: PlayState, input: PlayInput.ConnectionUp, o: Out): PlayState {
+        // A late setup success for an attempt that already failed doesn't revive it; the backoff decides.
+        if (input.connId != s.connId || s.connUp || s.reconnectPending) return s
+        val up = s.copy(connUp = true, upSinceSeq = s.seq)
+        return startLookup(up, initial = true, waiters = up.queuedRequests, o).copy(queuedRequests = emptyList())
+    }
+
+    private fun onConnectionLost(s: PlayState, connId: Long, result: PlayResult, o: Out): PlayState {
+        // Lost once is enough: the edge and a failed call can both report the same death.
+        if (connId != s.connId || s.reconnectPending) return s
+        val lookup = s.lookup
+        if (lookup != null) {
+            // What already arrived is evidence: commit it, and count what is missing as failed by the disconnect.
+            val missing = ProductType.entries.filterNot { it in lookup.results }.associateWith { TypeResult.Failed(result) }
+            return finishLookup(s.copy(lookup = null), lookup.copy(results = lookup.results + missing), o, result)
+        }
+        return markLost(s, result, o)
+    }
+
+    /** The connection is gone because of [decisive]: availability from its class, then back off and reconnect. */
+    private fun markLost(s: PlayState, decisive: PlayResult, o: Out): PlayState {
+        o.fx += PlayEffect.Disconnect(s.connId)
+        val streak = s.failStreak + 1
+        var next = s.copy(
+            connUp = false,
+            failStreak = streak,
+            reconnectPending = true,
+            // The latest failure decides: BILLING_UNAVAILABLE sets it, any other failure clears it.
+            unavailable = decisive.outcome == Outcome.UNAVAILABLE,
+            availabilitySeq = s.seq,
+            settled = true,
+        )
+        o.fx += PlayEffect.ScheduleReconnect(s.connId, backoffMs(streak))
+        report(next, if (next.unavailable) ProviderAnswer.Unavailable else ProviderAnswer.TemporaryFailure, o)
+        // Requests waiting for a connection get this failure now, not a timeout: a device without Play billing answers
+        // a Restore with "unavailable" at once. A caller who still wants a fresh answer asks again.
+        if (next.queuedRequests.isNotEmpty()) {
+            next.queuedRequests.forEach { o.replies += ProviderReply(it, false, decisive.toFailure()) }
+            next = next.copy(queuedRequests = emptyList())
+        }
+        return next
+    }
+
+    private fun onDemand(s: PlayState, o: Out): PlayState =
+        if (s.started && s.reconnectPending) connect(s, o) else s
+
+    // ---- lookups ----
+
+    private fun onRefreshRequested(s: PlayState, requestId: Long, o: Out): PlayState = when {
+        // Served by the NEXT lookup: one that started before the request may predate what the caller wants to see.
+        s.lookup != null || !s.connUp -> onDemand(s.copy(queuedRequests = s.queuedRequests + requestId), o)
+        else -> startLookup(s, initial = false, waiters = listOf(requestId), o)
+    }
+
+    private fun onForeground(s: PlayState, o: Out): PlayState = when {
+        !s.started -> s
+        // A running lookup is fresh enough for a revalidation; unlike Restore, coming back doesn't need a newer one.
+        s.lookup != null -> s
+        !s.connUp -> onDemand(s, o)
+        else -> startLookup(s, initial = false, waiters = emptyList(), o)
+    }
+
+    private fun startLookup(s: PlayState, initial: Boolean, waiters: List<Long>, o: Out): PlayState {
+        val lookup = Lookup(s.nextLookupId, s.connId, startSeq = s.seq, initial = initial, waiters = waiters)
+        o.fx += PlayEffect.StartQueries(lookup.id)
+        return s.copy(lookup = lookup, nextLookupId = s.nextLookupId + 1)
+    }
+
+    private fun onQueryDone(s: PlayState, input: PlayInput.QueryDone, o: Out): PlayState {
+        val lookup = s.lookup?.takeIf { it.id == input.lookupId } ?: return s // stale or abandoned
+        val updated = lookup.copy(results = lookup.results + (input.type to input.result))
+        if (updated.results.size < ProductType.entries.size) return s.copy(lookup = updated)
+        return finishLookup(s.copy(lookup = null), updated, o, lostWith = null)
+    }
+
+    private fun finishLookup(s: PlayState, lookup: Lookup, o: Out, lostWith: PlayResult?): PlayState {
+        val answered = lookup.results.filterValues { it is TypeResult.Answered }
+            .mapValues { (_, r) -> (r as TypeResult.Answered).purchases.filter { it.state != PurchaseState.OTHER } }
+        val failures = lookup.results.values.filterIsInstance<TypeResult.Failed>().map { it.result }
+        // Checked over ALL failures, not one representative: either half can carry the definitive or the fatal one.
+        val unavailableFailure = failures.firstOrNull { it.outcome == Outcome.UNAVAILABLE }
+        val fatalFailure = failures.firstOrNull { it.killsConnection }
+        val failure = unavailableFailure ?: fatalFailure ?: failures.firstOrNull()
+        val complete = answered.size == ProductType.entries.size
+
+        var next = s.copy(
+            snapshots = s.snapshots + answered,
+            // A successful per-type answer supersedes the events it could have seen. Events newer than the lookup's
+            // start, and events of a type that failed, survive. Untyped events only fall to a complete answer.
+            events = s.events.filterNot { e ->
+                e.seq <= lookup.startSeq && (e.type in answered.keys || (complete && e.type == null))
+            },
+            lastLookup = LastLookup(lookup.connId, lookup.startSeq, answered.keys, failure),
+            settled = true,
+        )
+
+        val eventsSinceStart = next.events.filter { it.seq > lookup.startSeq }
+        val confirmedKnown = answered.values.flatten().filter { it.isOwned && isKnown(it) } +
+            eventsSinceStart.filter { it.purchase.isOwned && it.type != null }.map { it.purchase }
+
+        next = next.copy(
+            unavailable = when {
+                unavailableFailure != null && confirmedKnown.isEmpty() -> true
+                complete || confirmedKnown.isNotEmpty() -> false
+                else -> next.unavailable
+            },
+            availabilitySeq = if (failure != null || complete || confirmedKnown.isNotEmpty()) s.seq else next.availabilitySeq,
+        )
+
+        // A connection's first lookup that learned nothing and had a failing query counts as a failed connection, so
+        // the reconnect backoff retries it. Anything owned (raw), a known pending payment or a confirming event keeps it.
+        val current = currentPurchases(next)
+        val learnedNothing = failure != null && current.none { it.isOwned } &&
+            current.none { it.state == PurchaseState.PENDING && isKnown(it) }
+        val failedInitial = lookup.initial && learnedNothing
+        val losing = lostWith != null || fatalFailure != null || failedInitial
+        if (!losing && lookup.initial) {
+            // An established connection ends an earlier "unavailable" unless this lookup said it again (Butler clears
+            // the flag once the initial refresh returns).
+            next = next.copy(failStreak = 0, unavailable = next.unavailable && unavailableFailure != null, availabilitySeq = s.seq)
+        }
+
+        // The one absence rule: a complete answer without a KNOWN Pro purchase, racing known events counted. Unknown
+        // products are listed (they still bill) but decide like an empty answer.
+        val confirmedIds = knownIds(confirmedKnown)
+        val answer = when {
+            confirmedKnown.isNotEmpty() -> ProviderAnswer.Confirmed(confirmedIds, complete)
+            complete -> ProviderAnswer.Absent
+            next.unavailable -> ProviderAnswer.Unavailable
+            else -> ProviderAnswer.TemporaryFailure
+        }
+        report(next, answer, o)
+        next = acknowledge(next, answered.values.flatten(), o)
+
+        if (losing) {
+            val decisive = unavailableFailure?.takeIf { confirmedKnown.isEmpty() } ?: lostWith ?: fatalFailure ?: failure!!
+            next = markLost(next, decisive, o)
+        }
+        if (next.connUp && next.lookup == null && next.queuedRequests.isNotEmpty()) {
+            next = startLookup(next, initial = false, waiters = next.queuedRequests, o).copy(queuedRequests = emptyList())
+        }
+        // The lookup's own evidence travels with the reply: Restore reports what it found even if the connection
+        // dropped right after and the view already shows grace.
+        val pendingIds = knownIds(answered.values.flatten().filter { it.state == PurchaseState.PENDING })
+        lookup.waiters.forEach { o.replies += ProviderReply(it, complete, failure?.toFailure(), confirmedIds, pendingIds) }
+        return next
+    }
+
+    private fun knownIds(purchases: List<Purchase>): List<String> =
+        purchases.flatMap { p -> p.productIds.filter { typeOf(it) != null } }.distinct()
+
+    // ---- purchase events and other calls ----
+
+    private fun onPurchasesUpdated(s: PlayState, input: PlayInput.PurchasesUpdated, o: Out): PlayState {
+        if (input.result.outcome != Outcome.OK) {
+            // A non-OK purchase callback reports how one payment attempt ended, not what the user owns or whether
+            // billing works here: BILLING_UNAVAILABLE in it ("can't charge this payment method") leaves availability
+            // alone. A BILLING_UNAVAILABLE returned by launchBillingFlow itself arrives as ActionFailed and does count.
+            o.fx += PlayEffect.PurchaseFlowResult(input.result)
+            // Async ITEM_ALREADY_OWNED after the sheet opened: reconcile silently with a fresh lookup.
+            return if (input.result.outcome == Outcome.ALREADY_OWNED) onRefreshRequested(s, INTERNAL_REQUEST, o) else s
+        }
+        // Events are facts whatever connection delivered them: never dropped because a connection ended.
+        val relevant = input.purchases.filter { it.state != PurchaseState.OTHER }
+        val next = s.copy(events = s.events + relevant.map { EventEntry(it, s.seq, typeOf(it)) })
+        val confirmed = relevant.filter { it.isOwned && isKnown(it) }
+        report(next, if (confirmed.isNotEmpty()) ProviderAnswer.Confirmed(knownIds(confirmed), complete = false) else null, o)
+        return acknowledge(next, relevant, o)
+    }
+
+    private fun onActionFailed(s: PlayState, input: PlayInput.ActionFailed, o: Out): PlayState {
+        // Ordered by when the call started, not when it returned: a slow call that began before a newer lookup
+        // decided availability must not overrule it.
+        val next = if (input.result.outcome == Outcome.UNAVAILABLE && input.startSeq >= s.availabilitySeq) {
+            // A status change, not an ownership answer: it must not start the grace-hint clock or count as a check.
+            s.copy(unavailable = true, availabilitySeq = s.seq).also { report(it, null, o) }
+        } else {
+            s
+        }
+        // Only the connection the call ran on can be declared dead by it, never its replacement.
+        return if (input.result.killsConnection && input.connId == next.connId && next.connUp) {
+            onConnectionLost(next, next.connId, input.result, o)
+        } else {
+            next
+        }
+    }
+
+    private fun acknowledge(s: PlayState, seen: List<Purchase>, o: Out): PlayState {
+        // Re-fires on every fresh sighting of an unacknowledged purchase: Purchase.isAcknowledged stays stale until a
+        // requery, re-acking is a no-op at Play, and a missed ack is refunded after 3 days.
+        val need = seen.filter { it.isOwned && !it.acknowledged && it.token !in s.ackInFlight }.distinctBy { it.token }
+        need.forEach { o.fx += PlayEffect.Acknowledge(it) }
+        return s.copy(ackInFlight = s.ackInFlight + need.map { it.token })
+    }
+
+    // ---- what Play vouches for ----
+
+    private fun merge(byToken: LinkedHashMap<String, Purchase>, p: Purchase) {
+        // Newer data wins, except that a purchase never goes back from PURCHASED to PENDING: a pending event that
+        // raced a query which already saw the completed payment must not hide it.
+        val existing = byToken[p.token]
+        if (existing?.isOwned == true && p.state == PurchaseState.PENDING) return
+        byToken[p.token] = p
+    }
+
+    /** Purchases Play vouches for right now: the latest lookup's answered types plus the events since it started. */
+    fun currentPurchases(s: PlayState): List<Purchase> {
+        if (!s.connUp) return emptyList()
+        val last = s.lastLookup?.takeIf { it.connId == s.connId }
+        val since = last?.startSeq ?: s.upSinceSeq
+        val byToken = LinkedHashMap<String, Purchase>()
+        last?.answered?.forEach { type -> s.snapshots[type].orEmpty().forEach { merge(byToken, it) } }
+        s.events.filter { it.seq > since }.forEach { merge(byToken, it.purchase) }
+        return byToken.values.toList()
+    }
+
+    /** Everything still remembered: every type's latest snapshot and every surviving event, current or not. */
+    private fun retainedPurchases(s: PlayState): List<Purchase> {
+        val byToken = LinkedHashMap<String, Purchase>()
+        s.snapshots.values.flatten().forEach { merge(byToken, it) }
+        s.events.forEach { merge(byToken, it.purchase) }
+        return byToken.values.toList()
+    }
+
+    override fun status(state: PlayState): ProviderStatus {
+        val owned = currentPurchases(state).filter { it.isOwned }
+        val known = owned.filter { isKnown(it) }
+        val last = state.lastLookup?.takeIf { it.connId == state.connId && state.connUp }
+        return ProviderStatus(
+            liveProducts = knownIds(known),
+            liveAbsent = known.isEmpty() && last?.isComplete == true,
+            unavailable = state.unavailable,
+            settled = state.settled,
+            owned = owned.map { it.toHolding() },
+            // Pending payments come from everything retained (a failed type's snapshot, a dropped connection), like
+            // BlueMusic's cd1f1db3: the user must keep seeing why the buy buttons are locked. Grants nothing.
+            pending = retainedPurchases(state).filter { p ->
+                p.state == PurchaseState.PENDING && owned.none { it.token == p.token }
+            }.map { it.toHolding() },
+            upgradedAt = known.maxOfOrNull { it.purchaseTime },
+        )
+    }
+
+    companion object {
+        const val INTERNAL_REQUEST = 0L
+        private const val MAX_BACKOFF_MS = 300_000L
+
+        /** 2s, 8s, 32s, 128s, then 5 min: the current connect loop's schedule. */
+        fun backoffMs(streak: Int): Long = if (streak >= 5) MAX_BACKOFF_MS else 2_000L shl (2 * (streak - 1))
+    }
+}
+
+private val Purchase.isOwned: Boolean get() = state == PurchaseState.PURCHASED
