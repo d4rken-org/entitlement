@@ -251,6 +251,20 @@ class ReviewFindingsTest {
     }
 
     @Test
+    fun `a held confirmation is written when a complete answer ends the hold, even with the same record`(): Unit =
+        with(Harness()) {
+            feed(Input.Hydrated(Record(), readFailed = true))
+            up()
+            fail(ONE_TIME, NET)
+            answer(SUBSCRIPTION, owned(SUB_ID))
+            assertTrue(all<Effect.Persist>().isEmpty())
+            refresh()
+            answer(ONE_TIME)
+            answer(SUBSCRIPTION, owned(SUB_ID)) // same record, same millisecond
+            assertEquals(Verdict.Confirmed(now, SUB_ID), all<Effect.Persist>().single().record.verdict)
+        }
+
+    @Test
     fun `after a complete answer, a recovered history doesn't lend its one-time class to a later purchase`(): Unit =
         with(Harness()) {
             feed(Input.Hydrated(Record(), readFailed = true))

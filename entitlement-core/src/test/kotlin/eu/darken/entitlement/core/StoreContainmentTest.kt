@@ -1,6 +1,7 @@
 package eu.darken.entitlement.core
 
 import eu.darken.entitlement.Entitlement
+import eu.darken.entitlement.EntitlementHooks
 import eu.darken.entitlement.FreeBasis
 import eu.darken.entitlement.LogPriority
 import eu.darken.entitlement.Source
@@ -108,6 +109,7 @@ class StoreContainmentTest {
         advanceTimeBy(160_000L) // every retry fails the same way and the store stops waiting for the history
         runCurrent()
         assertTrue(hooks.bugs.isEmpty())
+        assertTrue(hooks.logs.isNotEmpty())
         assertTrue(hooks.logs.all { it.first == LogPriority.WARN })
     }
 
@@ -127,4 +129,40 @@ class StoreContainmentTest {
         val e = assertFailsWith<IllegalStateException> { ProviderUpdate(ProviderAnswer.Absent, status).checkCoherent() }
         assertFalse("SECRET-TOKEN" in e.message.orEmpty(), e.message)
     }
+
+    @Test
+    fun `hooks that throw don't take the store down`() = runTest {
+        val hooks = object : EntitlementHooks {
+            override fun log(priority: LogPriority, tag: String, message: () -> String) = error("log broken")
+            override fun reportBug(error: Throwable) = error("reporter broken")
+        }
+        val store = EntitlementStore(
+            backgroundScope, Engine(Policy(PolicyCatalog(emptyMap()), Source("probe")), ProbeReducer()), noEffects,
+            CountingStorage(), { now }, hooks, dispatcher = EmptyCoroutineContext,
+        )
+        store.start()
+        store.post(Boom)
+        store.post(Ping)
+        runCurrent()
+        assertEquals(1L, store.views.value.upgradedAtMs)
+    }
+
+    @Test
+    fun `an effect no driver handles is reported as a bug`() = runTest {
+        val hooks = TestHooks()
+        val reducer = object : ProviderReducer<ProbeState> by ProbeReducer() {
+            override fun reduce(state: ProbeState, input: Input, now: Long) =
+                if (input == Ping) ProviderStep(state, effects = listOf(Orphan)) else ProbeReducer().reduce(state, input, now)
+        }
+        val store = EntitlementStore(
+            backgroundScope, Engine(Policy(PolicyCatalog(emptyMap()), Source("probe")), reducer), noEffects,
+            CountingStorage(), { now }, hooks, dispatcher = EmptyCoroutineContext,
+        )
+        store.start()
+        store.post(Ping)
+        runCurrent()
+        assertEquals(1, hooks.bugs.size)
+    }
+
+    data object Orphan : Effect
 }

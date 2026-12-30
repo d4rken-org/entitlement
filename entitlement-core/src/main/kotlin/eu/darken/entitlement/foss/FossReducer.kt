@@ -23,7 +23,7 @@ internal sealed interface FossInput : Input {
     /** The sponsor-return unlock: create the record unless one exists (readable or not). */
     data class Create(val requestId: Long) : FossInput
 
-    /** The create finished: what is stored now, or null if even the existence check failed (nothing was written). */
+    /** The create finished: what is stored now, or null if it failed or timed out (what is stored is unknown). */
     data class Created(val requestId: Long, val record: FossRecord?) : FossInput
 }
 
@@ -60,8 +60,9 @@ internal class FossReducer(private val unlockId: String = UNLOCK_ID) : ProviderR
             step.copy(effects = step.effects + state.waitingCreates.map { FossEffect.CreateIfAbsent(it, now) })
         }
         Input.Foreground, FossInput.RetryDue -> if (!state.started || state.reading) ProviderStep(state) else read(state)
+        // Issued before a create: it can't tell the truth any more, and a newer read may be running.
         is FossInput.Read -> if (input.generation < state.generation) {
-            ProviderStep(state.copy(reading = false)) // issued before a create: it can't tell the truth any more
+            ProviderStep(state)
         } else {
             onRecord(state.copy(reading = false), input.record)
         }
@@ -71,10 +72,17 @@ internal class FossReducer(private val unlockId: String = UNLOCK_ID) : ProviderR
             ProviderStep(state.copy(waitingCreates = state.waitingCreates + input.requestId))
         }
         is FossInput.Created -> {
-            val bumped = state.copy(generation = state.generation + 1)
+            // Any read still out was issued before the create and is obsolete.
+            val bumped = state.copy(generation = state.generation + 1, reading = false)
             val step = if (input.record == null) {
-                // Failed or timed out: what is stored is unknown, so the current answer stays and a fresh read decides.
-                read(bumped)
+                // Failed or timed out: the unlock may be stored, so a "no record" answer no longer holds; an unlock
+                // already seen does. A fresh read decides.
+                val status = if (state.status.liveProducts.isEmpty()) {
+                    state.status.copy(liveAbsent = false, settled = false)
+                } else {
+                    state.status
+                }
+                read(bumped.copy(status = status))
             } else {
                 onRecord(bumped, input.record)
             }

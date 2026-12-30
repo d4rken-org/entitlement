@@ -259,10 +259,15 @@ class EntitlementStore<S>(
         _view.value = v
         tickJob?.cancel()
         v.wakeAt?.let { at ->
-            val wait = (at - now).coerceAtLeast(0L) + 1L
             tickJob = scope.launch {
-                delay(wait)
-                post(Input.Tick)
+                // Measured when the timer starts, so the owner's own latency doesn't delay the expiry.
+                val wait = try {
+                    at - clock()
+                } catch (e: Exception) {
+                    0L
+                }
+                delay(wait.coerceAtLeast(0L) + 1L)
+                requestTick()
             }
         }
     }

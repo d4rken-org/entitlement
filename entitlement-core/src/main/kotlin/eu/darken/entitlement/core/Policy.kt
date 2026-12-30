@@ -230,7 +230,9 @@ class Policy(private val catalog: PolicyCatalog, private val source: Source) {
     }
 
     private fun persistIfDirty(before: PolicyState, after: PolicyState, fx: MutableList<Effect>): PolicyState {
-        if (after.record == before.record || after.heldPartial) return after
+        if (after.heldPartial) return after
+        // A released hold was never written, even if the record it ends with looks the same.
+        if (after.record == before.record && !before.heldPartial) return after
         val version = after.recordVersion + 1
         fx += Effect.Persist(after.record, version)
         return after.copy(recordVersion = version)
