@@ -9,10 +9,13 @@ junit = "6.1.0"
 billing = "8.3.0"
 # ExistingPeriodicWorkPolicy.UPDATE (the periodic ack sweep) needs 2.8.0+; apps on newer versions resolve theirs.
 work = "2.8.1"
+# Toolchain floor: the oldest DataStore minor among the consuming apps.
+datastore = "1.1.7"
 
 [libraries]
 billing = { module = "com.android.billingclient:billing", version.ref = "billing" }
 work-runtime-ktx = { module = "androidx.work:work-runtime-ktx", version.ref = "work" }
+datastore-preferences = { module = "androidx.datastore:datastore-preferences", version.ref = "datastore" }
 kotlinx-coroutines-core = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-core", version.ref = "coroutines" }
 kotlinx-coroutines-test = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-test", version.ref = "coroutines" }
 junit-bom = { module = "org.junit:junit-bom", version.ref = "junit" }

@@ -1,7 +1,6 @@
 package eu.darken.entitlement.play
 
 import eu.darken.entitlement.core.Record
-import eu.darken.entitlement.core.RecordStorage
 import eu.darken.entitlement.core.Verdict
 
 /**
@@ -58,13 +57,4 @@ internal object LegacyCodec {
             }
         }
     }
-}
-
-/** A [RecordStorage] over the legacy keys; [edit] is one transaction (DataStore's `edit {}` in the app). */
-internal class LegacyRecordStorage(
-    private val read: suspend () -> LegacyKeys,
-    private val edit: suspend ((LegacyKeys) -> LegacyKeys) -> Unit,
-) : RecordStorage {
-    override suspend fun read(): Record = LegacyCodec.decode(read.invoke())
-    override suspend fun write(record: Record) = edit { previous -> LegacyCodec.encode(record, previous) }
 }

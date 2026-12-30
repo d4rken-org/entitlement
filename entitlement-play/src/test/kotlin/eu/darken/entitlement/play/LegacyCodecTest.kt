@@ -11,19 +11,6 @@ class LegacyCodecTest {
     private val catalog = PolicyCatalog.from(CONFIG)
     private val now = 100 * DAY
 
-    /** The pre-library apps' reading of the keys. */
-    private fun legacyGrace(k: LegacyKeys, at: Long): Boolean =
-        k.lastProAt > 0 && k.lastAbsentAt < k.lastProAt && at - k.lastProAt < catalog.graceMs(k.lastProSku)
-
-    /** The pre-library apps' writers: the confirmation stamp and the forward-only absence stamp. */
-    private fun legacyConfirm(k: LegacyKeys, sku: String, at: Long) = k.copy(
-        lastProAt = at,
-        lastProSku = sku,
-        proUnconfirmedAt = if (k.proUnconfirmedAt in 1..at) 0L else k.proUnconfirmedAt,
-    )
-
-    private fun legacyAbsent(k: LegacyKeys, at: Long) = k.copy(lastAbsentAt = maxOf(k.lastAbsentAt, at))
-
     private fun newGrace(r: Record, at: Long): Boolean =
         (r.verdict as? Verdict.Confirmed)?.let { at - it.at < catalog.graceMs(it.productId) } == true
 
@@ -38,8 +25,7 @@ class LegacyCodecTest {
 
     @Test
     fun `every sequence of verdicts, clock jumps included, decodes to the last one and the legacy reader agrees`() {
-        val times = listOf(now, now - 3 * DAY, now + 2 * DAY, now - 40 * DAY)
-        val verdicts = times.flatMap { t -> listOf(Verdict.Confirmed(t, SUB_ID), Verdict.Confirmed(t, IAP_ID), Verdict.Absent(t)) }
+        val verdicts = verdictsWithClockJumps(now)
         for (first in verdicts) for (second in verdicts) {
             var keys = LegacyKeys()
             keys = LegacyCodec.encode(Record(first), keys)
@@ -50,19 +36,19 @@ class LegacyCodecTest {
                 is Verdict.Absent -> assertIs<Verdict.Absent>(decoded, "$first then $second")
                 Verdict.None -> Unit
             }
-            assertEquals(newGrace(Record(decoded), now), legacyGrace(keys, now), "$first then $second")
+            assertEquals(newGrace(Record(decoded), now), LegacyApp.grace(keys, now), "$first then $second")
         }
     }
 
     @Test
     fun `the legacy writer after the new one, and the new one after the legacy one`() {
         val absentByNew = LegacyCodec.encode(Record(Verdict.Absent(now)), LegacyCodec.encode(Record(Verdict.Confirmed(now - DAY, SUB_ID)), LegacyKeys()))
-        assertEquals(Verdict.Confirmed(now + DAY, SUB_ID), LegacyCodec.decode(legacyConfirm(absentByNew, SUB_ID, now + DAY)).verdict)
+        assertEquals(Verdict.Confirmed(now + DAY, SUB_ID), LegacyCodec.decode(LegacyApp.confirm(absentByNew, SUB_ID, now + DAY)).verdict)
 
         val confirmedByNew = LegacyCodec.encode(Record(Verdict.Confirmed(now, IAP_ID)), LegacyKeys())
-        assertIs<Verdict.Absent>(LegacyCodec.decode(legacyAbsent(confirmedByNew, now + DAY)).verdict)
+        assertIs<Verdict.Absent>(LegacyCodec.decode(LegacyApp.absent(confirmedByNew, now + DAY)).verdict)
 
-        val absentByOld = legacyAbsent(legacyConfirm(LegacyKeys(), SUB_ID, now - DAY), now)
+        val absentByOld = LegacyApp.absent(LegacyApp.confirm(LegacyKeys(), SUB_ID, now - DAY), now)
         assertEquals(Verdict.Confirmed(now + 1, SUB_ID), LegacyCodec.decode(LegacyCodec.encode(Record(Verdict.Confirmed(now + 1, SUB_ID)), absentByOld)).verdict)
     }
 
@@ -78,6 +64,6 @@ class LegacyCodecTest {
         val keys = LegacyCodec.encode(record, LegacyKeys())
         assertEquals(now - DAY, LegacyCodec.decode(keys).everProAt)
         assertIs<Verdict.Absent>(LegacyCodec.decode(keys).verdict)
-        assertEquals(false, legacyGrace(keys, now))
+        assertEquals(false, LegacyApp.grace(keys, now))
     }
 }
