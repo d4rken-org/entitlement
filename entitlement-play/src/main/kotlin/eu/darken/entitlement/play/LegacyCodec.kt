@@ -17,7 +17,7 @@ internal data class LegacyKeys(
 /**
  * Stores the record in the legacy keys, so backups and rollbacks to app versions from before the library keep working.
  * Those versions read Pro history as `lastProAt > 0 && lastAbsentAt < lastProAt`, with the window from `lastProSku`
- * (reimplemented in LegacyCodecTest). The encoder keeps that comparison equal to the verdict whatever the clock did:
+ * (reimplemented in LegacyApp, test sources). The encoder keeps that comparison equal to the verdict whatever the clock did:
  *
  * | verdict          | lastProAt / lastProSku | lastAbsentAt                          |
  * |------------------|------------------------|---------------------------------------|

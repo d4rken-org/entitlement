@@ -16,19 +16,23 @@ import eu.darken.entitlement.ProBasis
 import eu.darken.entitlement.ProState
 import eu.darken.entitlement.core.PolicyCatalog
 import eu.darken.entitlement.core.Record
+import eu.darken.entitlement.core.RecordStorage
 import eu.darken.entitlement.core.Verdict
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import org.junit.jupiter.api.io.TempDir
 import java.io.File
 import java.io.IOException
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -38,9 +42,9 @@ import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 /**
- * The record against real Preferences DataStore files on the JVM: present, absent, undecodable, unreadable, and the key
- * sets and SharedPreferences of earlier app versions. "Old app" is a plain DataStore with the pre-library reader and
- * writers ([LegacyApp]) and no corruption handler.
+ * The record against real Preferences DataStore files on the JVM: present, absent, undecodable, unreadable, older key
+ * sets and SharedPreferences. "Old app" is a plain DataStore with [LegacyApp]'s reader and writers and no corruption
+ * handler.
  */
 class RecordDataStoreTest {
     @TempDir
@@ -52,8 +56,15 @@ class RecordDataStoreTest {
 
     private fun file(name: String = "settings_gplay") = File(dir, "$name.preferences_pb")
 
-    /** Real I/O on DataStore's own dispatcher; bounded so a wedged file fails the test instead of hanging it. */
+    /** Real file I/O on Dispatchers.IO; bounded so a wedged file fails the test instead of hanging it. */
     private fun io(block: suspend CoroutineScope.() -> Unit) = runBlocking(Dispatchers.IO) { withTimeout(30_000L) { block() } }
+
+    private fun storage(
+        file: File,
+        scope: CoroutineScope,
+        migrations: List<DataMigration<Preferences>> = emptyList(),
+        clock: () -> Long = { now },
+    ) = DataStoreRecordStorage(recordDataStore({ file }, migrations, Diagnostics(hooks), clock, scope), scope)
 
     /** The library's DataStore on [file], closed afterwards so the next opener may use the file. */
     private suspend fun <T> library(
@@ -64,7 +75,7 @@ class RecordDataStoreTest {
     ): T {
         val job = SupervisorJob()
         return try {
-            block(DataStoreRecordStorage(recordDataStore({ file }, migrations, Diagnostics(hooks), clock, CoroutineScope(Dispatchers.IO + job))))
+            block(storage(file, CoroutineScope(Dispatchers.IO + job), migrations, clock))
         } finally {
             job.cancelAndJoin()
         }
@@ -86,7 +97,31 @@ class RecordDataStoreTest {
         return scratch.readBytes()
     }
 
+    /** A migration that hangs on first read until [release]; [entered] tells when it started. */
+    private fun hangingMigration(entered: CompletableDeferred<Unit>, release: CompletableDeferred<Unit>) =
+        object : DataMigration<Preferences> {
+            override suspend fun shouldMigrate(currentData: Preferences) = true
+            override suspend fun migrate(currentData: Preferences): Preferences {
+                entered.complete(Unit)
+                release.await()
+                return currentData
+            }
+
+            override suspend fun cleanUp() {}
+        }
+
+    /** A port that reports when the store first tries to connect, which it does only once hydration was applied. */
+    private fun signalling(port: FakePort, connecting: CompletableDeferred<Unit>) = object : BillingClientPort by port {
+        override fun newClient(onPurchasesUpdated: (PlayResult, List<Purchase>) -> Unit): BillingClientPort.Client =
+            port.newClient(onPurchasesUpdated).also { connecting.complete(Unit) }
+    }
+
     private fun graceNow(r: Record) = (r.verdict as? Verdict.Confirmed)?.let { now - it.at < catalog.graceMs(it.productId) } == true
+
+    @Test
+    fun `the file is today's settings_gplay`() {
+        assertEquals("settings_gplay", StorageOptions().name)
+    }
 
     @Test
     fun `no file reads as no history, and the first write creates a file the old app reads`() = io {
@@ -152,7 +187,7 @@ class RecordDataStoreTest {
         val f = file()
         oldApp(f) {
             LegacyApp.confirm(it, SUB_ID, now - 2 * DAY)
-            it.edit { prefs -> prefs[StoredKeys.PRO_UNCONFIRMED_AT] = now - DAY }
+            it.edit { prefs -> prefs[LegacyApp.PRO_UNCONFIRMED_AT] = now - DAY }
         }
         val read = library(f) { it.read() }
         assertEquals(Record(Verdict.Confirmed(now - 2 * DAY, SUB_ID), unconfirmedSince = now - DAY, everProAt = now - 2 * DAY), read)
@@ -162,30 +197,30 @@ class RecordDataStoreTest {
     }
 
     @Test
-    fun `the key sets of earlier app versions decode`() = io {
-        // Only lastProAt: the schema before the SKU and the episode were stored.
+    fun `partial key sets decode`() = io {
+        // Only lastProAt: an unknown product, so the shorter window.
         val proAtOnly = file("a")
-        oldApp(proAtOnly) { it.edit { prefs -> prefs[StoredKeys.LAST_PRO_AT] = now - DAY } }
+        oldApp(proAtOnly) { it.edit { prefs -> prefs[LegacyApp.LAST_PRO_AT] = now - DAY } }
         assertEquals(Record(Verdict.Confirmed(now - DAY, ""), everProAt = now - DAY), library(proAtOnly) { it.read() })
 
         // No lastAbsentAt: a confirmation stays live until it expires.
         val noAbsence = file("b")
         oldApp(noAbsence) {
             it.edit { prefs ->
-                prefs[StoredKeys.LAST_PRO_AT] = now - DAY
-                prefs[StoredKeys.LAST_PRO_SKU] = IAP_ID
-                prefs[StoredKeys.PRO_UNCONFIRMED_AT] = now - 1
+                prefs[LegacyApp.LAST_PRO_AT] = now - DAY
+                prefs[LegacyApp.LAST_PRO_SKU] = IAP_ID
+                prefs[LegacyApp.PRO_UNCONFIRMED_AT] = now - 1
             }
         }
         assertEquals(Record(Verdict.Confirmed(now - DAY, IAP_ID), now - 1, now - DAY), library(noAbsence) { it.read() })
 
-        // A recovery marker from an app's own corruption handler, and keys nobody knows, are left alone.
+        // A recovery marker already in the file, and keys nobody knows, are left alone.
         val marked = file("c")
         val other = stringPreferencesKey("somebody.else")
         oldApp(marked) {
             LegacyApp.confirm(it, SUB_ID, now - DAY)
             it.edit { prefs ->
-                prefs[StoredKeys.RECOVERED_AT] = 1_234L
+                prefs[LegacyApp.RECOVERED_AT] = 1_234L
                 prefs[other] = "kept"
             }
         }
@@ -232,34 +267,68 @@ class RecordDataStoreTest {
         // No handler: the file must be valid by itself.
         oldApp(f) {
             assertEquals(LegacyKeys(now, SUB_ID), LegacyApp.read(it))
-            assertEquals(1_234L, it.data.first()[StoredKeys.RECOVERED_AT])
+            assertEquals(1_234L, it.data.first()[LegacyApp.RECOVERED_AT])
         }
     }
 
     @Test
-    fun `a failing clock still lets the corruption handler replace the file`() = io {
-        val f = file().apply { writeBytes(byteArrayOf(-1, -1, -1, -1, -1)) }
-        library(f, clock = { throw IllegalStateException("clock") }) {
-            assertEquals(Record(), it.read())
-            assertEquals(1L, it.recoveredAt())
-        }
-    }
-
-    @Test
-    fun `a value of the wrong type reads as absent, and the next write replaces it`() = io {
-        val f = file()
-        oldApp(f) {
-            it.edit { prefs ->
-                prefs[stringPreferencesKey("gplay.cache.lastProAt")] = "garbage"
-                prefs[longPreferencesKey("gplay.cache.lastProSku")] = 3L
-                prefs[StoredKeys.LAST_ABSENT_AT] = now - 2 * DAY
+    fun `a clock that fails or reads 0 still marks the replacement`() = io {
+        for ((name, clock) in listOf<Pair<String, () -> Long>>("throws" to { throw IllegalStateException("clock") }, "zero" to { 0L })) {
+            val f = file(name).apply { writeBytes(byteArrayOf(-1, -1, -1, -1, -1)) }
+            library(f, clock = clock) {
+                assertEquals(Record(), it.read(), name)
+                assertEquals(1L, it.recoveredAt(), name)
             }
         }
-        library(f) {
-            assertEquals(Record(Verdict.Absent(now - 2 * DAY)), it.read())
-            it.write(Record(Verdict.Confirmed(now, IAP_ID)))
+    }
+
+    @Test
+    fun `an absence of the wrong type makes the history unreadable, and the next write repairs it`() = io {
+        // Read as absent, it would revive the spent confirmation.
+        val f = file()
+        oldApp(f) {
+            LegacyApp.confirm(it, SUB_ID, now - DAY)
+            it.edit { prefs -> prefs[stringPreferencesKey("gplay.cache.lastAbsentAt")] = "garbage" }
         }
-        assertEquals(LegacyKeys(now, IAP_ID, lastAbsentAt = now - 2 * DAY), oldApp(f) { LegacyApp.read(it) })
+        library(f) {
+            assertFailsWith<IOException> { it.read() }
+            it.write(Record(Verdict.Absent(now), everProAt = now - DAY))
+            assertIs<Verdict.Absent>(it.read().verdict)
+        }
+        val keys = oldApp(f) { LegacyApp.read(it) }
+        assertEquals(now, keys.lastAbsentAt)
+        assertTrue(!LegacyApp.grace(keys, now))
+    }
+
+    @Test
+    fun `a confirmation or product of the wrong type makes the history unreadable`() = io {
+        val stamps = file("a")
+        oldApp(stamps) { it.edit { prefs -> prefs[stringPreferencesKey("gplay.cache.lastProAt")] = "garbage" } }
+        library(stamps) {
+            assertFailsWith<IOException> { it.read() }
+            it.write(Record(Verdict.Confirmed(now, IAP_ID)))
+            assertEquals(Verdict.Confirmed(now, IAP_ID), it.read().verdict)
+        }
+        assertEquals(LegacyKeys(now, IAP_ID), oldApp(stamps) { LegacyApp.read(it) })
+
+        val product = file("b")
+        oldApp(product) {
+            it.edit { prefs ->
+                prefs[LegacyApp.LAST_PRO_AT] = now - DAY
+                prefs[longPreferencesKey("gplay.cache.lastProSku")] = 3L
+            }
+        }
+        library(product) { assertFailsWith<IOException> { it.read() } }
+    }
+
+    @Test
+    fun `an episode start of the wrong type reads as none`() = io {
+        val f = file()
+        oldApp(f) {
+            LegacyApp.confirm(it, SUB_ID, now - DAY)
+            it.edit { prefs -> prefs[stringPreferencesKey("gplay.cache.proUnconfirmedAt")] = "garbage" }
+        }
+        assertEquals(Record(Verdict.Confirmed(now - DAY, SUB_ID), everProAt = now - DAY), library(f) { it.read() })
     }
 
     @Test
@@ -274,6 +343,48 @@ class RecordDataStoreTest {
             f.delete()
             f.writeBytes(valid)
             assertEquals(Verdict.Confirmed(now - DAY, SUB_ID), storage.read().verdict)
+        }
+    }
+
+    @Test
+    fun `a first read that hangs doesn't hold the caller past its bound, and finishes later`() = io {
+        val f = file()
+        oldApp(f) { LegacyApp.confirm(it, SUB_ID, now - DAY) }
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        library(f, listOf(hangingMigration(entered, release))) { storage ->
+            try {
+                val bounded = async { withTimeoutOrNull(200L) { storage.read() } }
+                entered.await()
+                assertNull(withTimeout(5_000L) { bounded.await() })
+            } finally {
+                release.complete(Unit)
+            }
+            assertEquals(Verdict.Confirmed(now - DAY, SUB_ID), storage.read().verdict)
+        }
+    }
+
+    @Test
+    fun `a first read that hangs doesn't hold back the connection to Play`() = io {
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val connecting = CompletableDeferred<Unit>()
+        val job = SupervisorJob()
+        val scope = CoroutineScope(Dispatchers.Default + job)
+        try {
+            val storage = storage(file(), CoroutineScope(Dispatchers.IO + job), listOf(hangingMigration(entered, release)))
+            val stack = PlayStack(
+                scope, CONFIG, signalling(FakePort(scope), connecting), storage, clock = { now }, hooks, FakeScheduler(),
+                dispatcher = Dispatchers.Default,
+            )
+            stack.start()
+            entered.await()
+            withTimeout(10_000L) { connecting.await() } // after the store's 2 s bound on the read
+            assertTrue(!release.isCompleted) // the read still hangs
+            assertTrue(!stack.store.snapshot().historyKnown)
+        } finally {
+            release.complete(Unit)
+            job.cancelAndJoin()
         }
     }
 
@@ -300,17 +411,40 @@ class RecordDataStoreTest {
         val job = SupervisorJob()
         val scope = CoroutineScope(Dispatchers.Default + job)
         try {
-            val storage = DataStoreRecordStorage(recordDataStore({ f }, emptyList(), Diagnostics(hooks), { now }, CoroutineScope(Dispatchers.IO + job)))
+            val real = storage(f, CoroutineScope(Dispatchers.IO + job))
+            val firstReadFailed = CompletableDeferred<Unit>()
+            val retry = CompletableDeferred<Unit>()
+            val reads = AtomicInteger()
+            // Retries wait for the test, so none sees the file half replaced.
+            val gated = object : RecordStorage {
+                override suspend fun read(): Record {
+                    if (reads.incrementAndGet() > 1) {
+                        retry.await()
+                        return real.read()
+                    }
+                    try {
+                        return real.read()
+                    } catch (e: IOException) {
+                        firstReadFailed.complete(Unit)
+                        throw e
+                    }
+                }
+
+                override suspend fun write(record: Record) = real.write(record)
+            }
+            val connecting = CompletableDeferred<Unit>()
             val stack = PlayStack(
-                scope, CONFIG, FakePort(scope), storage, clock = { now }, hooks, FakeScheduler(),
-                hydrationRetriesMs = List(50) { 100L }, dispatcher = Dispatchers.Default,
+                scope, CONFIG, signalling(FakePort(scope), connecting), gated, clock = { now }, hooks, FakeScheduler(),
+                hydrationRetriesMs = List(5) { 100L }, dispatcher = Dispatchers.Default,
             )
             stack.start()
-            while (hooks.logs.none { "operation failed" in it.second }) delay(10)
-            assertTrue(!stack.store.snapshot().entitlement.isPro)
+            firstReadFailed.await()
+            connecting.await()
+            assertTrue(!stack.store.snapshot().historyKnown)
 
             f.delete()
             f.writeBytes(valid)
+            retry.complete(Unit)
             val recovered = stack.store.views.first { it.entitlement.isPro }
             assertEquals(Entitlement.Pro(ProBasis.Grace(now - DAY + catalog.graceMs(SUB_ID))), recovered.entitlement)
             assertTrue(recovered.historyKnown)
@@ -327,6 +461,13 @@ class RecordDataStoreTest {
         assertFailsWith<IllegalArgumentException> { opener.obtain(StorageOptions(sharedPrefsMigration = true)) { Any() } }
         val other = opener.obtain(StorageOptions(name = "settings_other")) { Any() }
         assertTrue(other !== first)
+    }
+
+    @Test
+    fun `a storage name is a plain file name`() {
+        for (name in listOf("", ".", "..", "./settings_gplay", "../settings_gplay", "a/b", "a\\b")) {
+            assertFailsWith<IllegalArgumentException>(name) { StorageOptions(name = name) }
+        }
     }
 }
 

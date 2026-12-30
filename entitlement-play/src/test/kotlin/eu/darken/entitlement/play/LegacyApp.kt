@@ -3,15 +3,26 @@ package eu.darken.entitlement.play
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.longPreferencesKey
+import androidx.datastore.preferences.core.stringPreferencesKey
 import eu.darken.entitlement.core.PolicyCatalog
 import eu.darken.entitlement.core.Verdict
 import kotlinx.coroutines.flow.first
 
-/** The pre-library apps' reader and writers of the legacy keys, in memory and as DataStore transactions. */
+/**
+ * A model of the pre-library apps' reader and writers of the legacy keys, in memory and as DataStore transactions.
+ * Its keys are spelled out here, not taken from [StoredKeys], so a renamed key fails the compatibility tests.
+ */
 internal object LegacyApp {
     private val catalog = PolicyCatalog.from(CONFIG)
 
-    /** The pre-library reading: Pro history iff `lastProAt > 0 && lastAbsentAt < lastProAt`, windowed by product. */
+    val LAST_PRO_AT = longPreferencesKey("gplay.cache.lastProAt")
+    val LAST_PRO_SKU = stringPreferencesKey("gplay.cache.lastProSku")
+    val LAST_ABSENT_AT = longPreferencesKey("gplay.cache.lastAbsentAt")
+    val PRO_UNCONFIRMED_AT = longPreferencesKey("gplay.cache.proUnconfirmedAt")
+    val RECOVERED_AT = longPreferencesKey("gplay.cache.recoveredAt")
+
+    /** Pro history iff `lastProAt > 0 && lastAbsentAt < lastProAt`, windowed by product. */
     fun grace(k: LegacyKeys, at: Long): Boolean =
         k.lastProAt > 0 && k.lastAbsentAt < k.lastProAt && at - k.lastProAt < catalog.graceMs(k.lastProSku)
 
@@ -27,25 +38,25 @@ internal object LegacyApp {
 
     suspend fun read(store: DataStore<Preferences>): LegacyKeys = store.data.first().let {
         LegacyKeys(
-            lastProAt = it[StoredKeys.LAST_PRO_AT] ?: 0L,
-            lastProSku = it[StoredKeys.LAST_PRO_SKU] ?: "",
-            lastAbsentAt = it[StoredKeys.LAST_ABSENT_AT] ?: 0L,
-            proUnconfirmedAt = it[StoredKeys.PRO_UNCONFIRMED_AT] ?: 0L,
+            lastProAt = it[LAST_PRO_AT] ?: 0L,
+            lastProSku = it[LAST_PRO_SKU] ?: "",
+            lastAbsentAt = it[LAST_ABSENT_AT] ?: 0L,
+            proUnconfirmedAt = it[PRO_UNCONFIRMED_AT] ?: 0L,
         )
     }
 
     suspend fun confirm(store: DataStore<Preferences>, sku: String, at: Long) {
         store.edit { prefs ->
-            prefs[StoredKeys.LAST_PRO_SKU] = sku
-            prefs[StoredKeys.LAST_PRO_AT] = at
-            val episodeStart = prefs[StoredKeys.PRO_UNCONFIRMED_AT] ?: 0L
-            if (episodeStart in 1..at) prefs[StoredKeys.PRO_UNCONFIRMED_AT] = 0L
+            prefs[LAST_PRO_SKU] = sku
+            prefs[LAST_PRO_AT] = at
+            val episodeStart = prefs[PRO_UNCONFIRMED_AT] ?: 0L
+            if (episodeStart in 1..at) prefs[PRO_UNCONFIRMED_AT] = 0L
         }
     }
 
     suspend fun absent(store: DataStore<Preferences>, at: Long) {
         store.edit { prefs ->
-            if ((prefs[StoredKeys.LAST_ABSENT_AT] ?: 0L) < at) prefs[StoredKeys.LAST_ABSENT_AT] = at
+            if ((prefs[LAST_ABSENT_AT] ?: 0L) < at) prefs[LAST_ABSENT_AT] = at
         }
     }
 }
