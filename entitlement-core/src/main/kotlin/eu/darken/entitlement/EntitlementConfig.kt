@@ -10,6 +10,11 @@ data class EntitlementConfig(
     val decisionDeadlineMs: Long = 2_000L,
     /** How long [ProDisplay.firstFrame] waits for the local history read. */
     val firstFrameTimeoutMs: Long = 500L,
+    /**
+     * Play flavor: also sweep for unacknowledged purchases every 12 hours, which covers purchases made outside the app
+     * (a Play Store resubscribe) that no in-process check would see before Play refunds them.
+     */
+    val periodicAckSweep: Boolean = false,
 ) {
     init {
         val duplicates = products.groupBy { it.id }.filterValues { it.size > 1 }.keys

@@ -1,112 +1,218 @@
 package eu.darken.entitlement.play
 
-import eu.darken.entitlement.EntitlementConfig
 import eu.darken.entitlement.EntitlementHooks
+import eu.darken.entitlement.LogPriority
 import eu.darken.entitlement.ProductType
-import eu.darken.entitlement.Source
 import eu.darken.entitlement.core.Attempt
 import eu.darken.entitlement.core.Effect
-import eu.darken.entitlement.core.Engine
-import eu.darken.entitlement.core.EntitlementStore
 import eu.darken.entitlement.core.Input
 import eu.darken.entitlement.core.Outcome
-import eu.darken.entitlement.core.Policy
-import eu.darken.entitlement.core.PolicyCatalog
 import eu.darken.entitlement.core.ProviderDriver
-import eu.darken.entitlement.core.RecordStorage
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withTimeoutOrNull
-import kotlin.coroutines.CoroutineContext
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 
-/** The BillingClient boundary. The real one wraps one BillingClient per connection id. */
-internal interface PlayEdge {
-    /**
-     * Start a client for [connId]; report ConnectionUp/ConnectionLost and every onPurchasesUpdated through [post],
-     * synchronously from the callback, so the inbox sees them in Play's delivery order.
-     */
-    fun connect(connId: Long, post: (Input) -> Unit)
-    fun disconnect(connId: Long)
-    suspend fun queryPurchases(type: ProductType): Pair<PlayResult, List<Purchase>>
-    suspend fun acknowledge(purchase: Purchase): PlayResult
+internal data class PlayTimings(
+    /** A connection whose setup never calls back fails after this, into the reconnect backoff. */
+    val setupMs: Long = 30_000L,
+    /** Per product type: a hanging query must not swallow its sibling's answer. */
+    val queryMs: Long = 30_000L,
+    /** One acknowledgement attempt, the wait for a connection included. */
+    val ackAttemptMs: Long = 30_000L,
+    val ackAttempts: Int = 3,
+    /** Attempt n waits n times this before the next one: 3 s, 6 s. */
+    val ackRetryBaseMs: Long = 3_000L,
+    /** After a pass left a purchase unacknowledged for a transient reason. */
+    val ackRedriveMs: Long = 5 * 60_000L,
+    /** How long a sweep waits for acknowledgements already running. */
+    val sweepLockWaitMs: Long = 2 * 60_000L,
+)
+
+/** Set once the store exists: the driver is built before it. Until then posts go nowhere (nothing runs yet). */
+internal class Inbox {
+    @Volatile
+    var post: (Input) -> Unit = {}
 }
 
-/** Play's effects: one BillingClient per connection id behind [PlayEdge]. */
+/** The connection whose setup succeeded and that nobody has declared lost since: the one new calls may use. */
+internal class LiveConnection {
+    private val _current = MutableStateFlow<Connection?>(null)
+    val current: StateFlow<Connection?> = _current
+
+    fun up(connection: Connection) {
+        _current.value = connection
+    }
+
+    /** Only [connection] itself: a replacement must not be dropped for its predecessor's death. */
+    fun dead(connection: Connection) {
+        _current.compareAndSet(connection, null)
+    }
+}
+
+/** One BillingClient and the id of the connection it serves. */
+internal class Connection(val id: Long, val client: BillingClientPort.Client) {
+    /** The setup callback and the setup timeout race; the first one decides, once. */
+    val setupSettled = AtomicBoolean(false)
+}
+
+/** Never throws: diagnostics must not change what happens. Messages carry codes and types, never purchase data. */
+internal class Diagnostics(private val hooks: EntitlementHooks) {
+    fun log(priority: LogPriority, message: () -> String) {
+        try {
+            hooks.log(priority, TAG, message)
+        } catch (_: Exception) {
+        }
+    }
+
+    fun bug(error: Throwable) {
+        try {
+            hooks.reportBug(error)
+        } catch (_: Exception) {
+        }
+    }
+
+    private companion object {
+        const val TAG = "Entitlement.Play"
+    }
+}
+
+/**
+ * Play's effects. Every BillingClient call reports back through the inbox exactly once: its own callback, its
+ * timeout, or the exception it threw, whichever comes first. Callbacks post synchronously from Play's thread, so
+ * the owner sees a query result and a disconnect in the order Play delivered them.
+ */
 internal class PlayDriver(
-    private val edge: PlayEdge,
-    private val queryTimeoutMs: Long = 30_000L,
+    private val port: BillingClientPort,
+    private val scope: CoroutineScope,
+    private val inbox: Inbox,
+    private val live: LiveConnection,
+    private val acks: AckRunner,
+    private val diagnostics: Diagnostics,
+    private val timings: PlayTimings = PlayTimings(),
 ) : ProviderDriver<PlayState> {
+
+    private val connections = ConcurrentHashMap<Long, Connection>()
+
+    private fun post(input: Input) = inbox.post(input)
+
     override fun run(effect: Effect, state: PlayState, post: (Input) -> Unit, scope: CoroutineScope, attempt: Attempt): Boolean {
         when (effect) {
-            is PlayEffect.Connect -> try {
-                edge.connect(effect.connId, post)
-            } catch (e: Exception) {
-                post(PlayInput.ConnectionLost(effect.connId, PlayResult(Codes.ERROR, "connect threw: $e")))
-            }
-            is PlayEffect.Disconnect -> edge.disconnect(effect.connId)
-            is PlayEffect.StartQueries -> ProductType.entries.forEach { type ->
-                scope.launch {
-                    // Per type: a hanging query must not swallow its sibling's BILLING_UNAVAILABLE. A throwing edge is a
-                    // failed query, so the lookup always finishes.
-                    val answer = attempt { withTimeoutOrNull(queryTimeoutMs) { edge.queryPurchases(type) } }
-                    val result = when {
-                        answer == null -> TypeResult.Failed(PlayResult.timeout("query $type"))
-                        answer.first.outcome == Outcome.OK -> TypeResult.Answered(answer.second)
-                        else -> TypeResult.Failed(answer.first)
-                    }
-                    post(PlayInput.QueryDone(effect.lookupId, type, result))
-                }
-            }
-            is PlayEffect.ScheduleReconnect -> scope.launch {
+            is PlayEffect.Connect -> connect(effect.connId)
+            is PlayEffect.Disconnect -> disconnect(effect.connId)
+            is PlayEffect.StartQueries -> startQueries(effect.lookupId, state.connId)
+            is PlayEffect.ScheduleReconnect -> this.scope.launch {
                 delay(effect.delayMs)
                 post(PlayInput.ReconnectDue(effect.connId))
             }
-            is PlayEffect.Acknowledge -> {
-                val startSeq = state.seq
-                val connId = state.connId
-                scope.launch {
-                    // One attempt per sighting; the token is released either way, so the next sighting retries.
-                    try {
-                        val result = attempt { withTimeoutOrNull(queryTimeoutMs) { edge.acknowledge(effect.purchase) } }
-                            ?: PlayResult.timeout("ack")
-                        if (result.outcome != Outcome.OK) post(PlayInput.ActionFailed(result, startSeq, connId))
-                    } finally {
-                        post(PlayInput.AckFinished(effect.purchase.token))
-                    }
-                }
-            }
+            is PlayEffect.Acknowledge -> acks.enqueue(effect.purchase, state.seq)
+            is PlayEffect.PurchaseFlowResult -> Unit // for the purchase flow only; the store hands it out
             else -> return false
         }
         return true
     }
-}
 
-/** The Play flavor's store: Play adapter plus the policy. Not started: the caller calls [EntitlementStore.start]. */
-internal fun playStore(
-    scope: CoroutineScope,
-    config: EntitlementConfig,
-    edge: PlayEdge,
-    storage: RecordStorage,
-    clock: () -> Long,
-    hooks: EntitlementHooks,
-    queryTimeoutMs: Long = 30_000L,
-    hydrationRetriesMs: List<Long> = listOf(5_000L, 30_000L, 120_000L),
-    dispatcher: CoroutineContext = Dispatchers.Default,
-): EntitlementStore<PlayState> {
-    // Without products every purchase is unknown, and the first complete lookup would end every payer's grace.
-    require(config.products.isNotEmpty()) { "The Play flavor needs the products that grant Pro" }
-    return EntitlementStore(
-        scope,
-        Engine(Policy(PolicyCatalog.from(config), Source.PLAY), PlayReducer(config)),
-        PlayDriver(edge, queryTimeoutMs),
-        storage,
-        clock,
-        hooks,
-        decisionTimeoutMs = config.decisionDeadlineMs,
-        firstFrameTimeoutMs = config.firstFrameTimeoutMs,
-        hydrationRetriesMs = hydrationRetriesMs,
-        dispatcher = dispatcher,
-    )
+    private fun connect(connId: Long) {
+        val client = try {
+            // Purchase updates are facts whatever connection delivers them: they always reach the owner.
+            port.newClient { result, purchases -> post(PlayInput.PurchasesUpdated(result, purchases)) }
+        } catch (e: Exception) {
+            post(PlayInput.ConnectionLost(connId, threw("client creation", e)))
+            return
+        }
+        val connection = Connection(connId, client)
+        connections[connId] = connection
+        val timeout = scope.launch {
+            delay(timings.setupMs)
+            if (connection.setupSettled.compareAndSet(false, true)) {
+                post(PlayInput.ConnectionLost(connId, PlayResult.timeout("billing setup")))
+            }
+        }
+        try {
+            client.startConnection(
+                onSetupFinished = { result -> onSetupFinished(connection, timeout, result) },
+                onDisconnected = { onDisconnected(connection, timeout) },
+            )
+        } catch (e: Exception) {
+            if (connection.setupSettled.compareAndSet(false, true)) {
+                timeout.cancel()
+                post(PlayInput.ConnectionLost(connId, threw("startConnection", e)))
+            }
+        }
+    }
+
+    private fun onSetupFinished(connection: Connection, timeout: Job, result: PlayResult) {
+        // A late answer for an attempt that already timed out is ignored; the backoff has taken over.
+        if (!connection.setupSettled.compareAndSet(false, true)) return
+        timeout.cancel()
+        if (result.outcome == Outcome.OK) {
+            live.up(connection)
+            post(PlayInput.ConnectionUp(connection.id))
+        } else {
+            post(PlayInput.ConnectionLost(connection.id, result))
+        }
+    }
+
+    private fun onDisconnected(connection: Connection, timeout: Job) {
+        connection.setupSettled.set(true)
+        timeout.cancel()
+        live.dead(connection)
+        post(PlayInput.ConnectionLost(connection.id, PlayResult(Codes.SERVICE_DISCONNECTED, "billing service disconnected")))
+    }
+
+    private fun disconnect(connId: Long) {
+        val connection = connections.remove(connId) ?: return
+        connection.setupSettled.set(true)
+        live.dead(connection)
+        try {
+            connection.client.endConnection()
+        } catch (e: Exception) {
+            diagnostics.log(LogPriority.WARN) { "endConnection threw ${e::class.java.name}" }
+        }
+    }
+
+    private fun startQueries(lookupId: Long, connId: Long) {
+        val connection = connections[connId]
+        ProductType.entries.forEach { type ->
+            if (connection == null) {
+                post(PlayInput.QueryDone(lookupId, type, TypeResult.Failed(PlayResult(Codes.SERVICE_DISCONNECTED, "no client"))))
+                return@forEach
+            }
+            val done = AtomicBoolean(false)
+            val timeout = scope.launch {
+                delay(timings.queryMs)
+                if (done.compareAndSet(false, true)) {
+                    post(PlayInput.QueryDone(lookupId, type, TypeResult.Failed(PlayResult.timeout("query $type"))))
+                }
+            }
+            try {
+                connection.client.queryPurchases(type) { result, purchases ->
+                    // A callback after the timeout, or a second one, is a no-op.
+                    if (done.compareAndSet(false, true)) {
+                        timeout.cancel()
+                        val answer = if (result.outcome == Outcome.OK) {
+                            TypeResult.Answered(purchases)
+                        } else {
+                            TypeResult.Failed(result)
+                        }
+                        post(PlayInput.QueryDone(lookupId, type, answer))
+                    }
+                }
+            } catch (e: Exception) {
+                if (done.compareAndSet(false, true)) {
+                    timeout.cancel()
+                    post(PlayInput.QueryDone(lookupId, type, TypeResult.Failed(threw("query $type", e))))
+                }
+            }
+        }
+    }
+
+    companion object {
+        /** A call that threw: a temporary failure, described by the exception's class only. */
+        fun threw(call: String, e: Exception) = PlayResult(Codes.ERROR, "$call threw ${e::class.java.name}")
+    }
 }

@@ -1,0 +1,86 @@
+package eu.darken.entitlement.play
+
+import androidx.work.Data
+import androidx.work.ListenableWorker
+import eu.darken.entitlement.EntitlementConfig
+import eu.darken.entitlement.EntitlementHooks
+import eu.darken.entitlement.LogPriority
+import eu.darken.entitlement.Source
+import eu.darken.entitlement.core.Engine
+import eu.darken.entitlement.core.EntitlementStore
+import eu.darken.entitlement.core.Policy
+import eu.darken.entitlement.core.PolicyCatalog
+import eu.darken.entitlement.core.RecordStorage
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.plus
+import kotlin.coroutines.CoroutineContext
+
+/** The Play flavor's parts, wired: the store with the Play adapter, its driver, the acknowledgements. */
+internal class PlayStack(
+    scope: CoroutineScope,
+    private val config: EntitlementConfig,
+    port: BillingClientPort,
+    storage: RecordStorage,
+    private val clock: () -> Long,
+    hooks: EntitlementHooks,
+    private val scheduler: AckScheduler,
+    timings: PlayTimings = PlayTimings(),
+    hydrationRetriesMs: List<Long> = listOf(5_000L, 30_000L, 120_000L),
+    dispatcher: CoroutineContext = Dispatchers.Default,
+) {
+    private val ownScope = scope + dispatcher
+    private val diagnostics = Diagnostics(hooks)
+    private val inbox = Inbox()
+    private val live = LiveConnection()
+    private val acks = AckRunner(ownScope, inbox, live, scheduler, diagnostics, timings)
+
+    val store: EntitlementStore<PlayState>
+
+    init {
+        // Without products every purchase is unknown, and the first complete lookup would end every payer's grace.
+        require(config.products.isNotEmpty()) { "The Play flavor needs the products that grant Pro" }
+        store = EntitlementStore(
+            scope,
+            Engine(Policy(PolicyCatalog.from(config), Source.PLAY), PlayReducer(config)),
+            PlayDriver(port, ownScope, inbox, live, acks, diagnostics, timings),
+            storage,
+            clock,
+            hooks,
+            decisionTimeoutMs = config.decisionDeadlineMs,
+            firstFrameTimeoutMs = config.firstFrameTimeoutMs,
+            hydrationRetriesMs = hydrationRetriesMs,
+            dispatcher = dispatcher,
+        )
+        inbox.post = store::post
+    }
+
+    fun start() {
+        store.start()
+        if (config.periodicAckSweep) {
+            ownScope.launch {
+                try {
+                    scheduler.armPeriodicSweep()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    diagnostics.log(LogPriority.WARN) { "arming the periodic ack sweep failed: ${e::class.java.name}" }
+                }
+            }
+        }
+    }
+
+    /** The worker's sweep: COMPLETE only once every unacknowledged purchase of a fresh lookup was acknowledged. */
+    suspend fun ensureAllAcknowledged(): AckSweepResult = acks.sweep { store.refresh(SWEEP_REFRESH_TIMEOUT_MS) }
+
+    /** One run of the app's ack worker. */
+    suspend fun runAckWork(input: Data, runAttemptCount: Int): ListenableWorker.Result =
+        AckWork.run(input, runAttemptCount, clock) { ensureAllAcknowledged() }
+
+    private companion object {
+        /** A connection setup plus both queries, at their own bounds. */
+        const val SWEEP_REFRESH_TIMEOUT_MS = 90_000L
+    }
+}

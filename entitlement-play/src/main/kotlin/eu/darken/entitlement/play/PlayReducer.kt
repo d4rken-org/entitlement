@@ -21,9 +21,13 @@ internal sealed interface PlayInput : Input {
     data class PurchasesUpdated(val result: PlayResult, val purchases: List<Purchase>) : PlayInput
     /** A non-query call (ack, product details, launch) on connection [connId], started at [startSeq], came back non-OK. */
     data class ActionFailed(val result: PlayResult, val startSeq: Long, val connId: Long) : PlayInput
-    data class AckFinished(val token: String) : PlayInput {
-        override fun toString() = "AckFinished"
+    /** The acknowledgement of [token] ended; [acknowledged] if Play confirmed it. */
+    data class AckFinished(val token: String, val acknowledged: Boolean = false) : PlayInput {
+        override fun toString() = "AckFinished(acknowledged=$acknowledged)"
     }
+
+    /** Re-run acknowledgements that ended without success, without waiting for a fresh sighting. */
+    data object AckRedrive : PlayInput
     /** Someone wants billing now: cut a pending reconnect backoff short. */
     data object Demand : PlayInput
     data class ReconnectDue(val connId: Long) : PlayInput
@@ -43,6 +47,9 @@ internal sealed interface TypeResult {
     data class Answered(val purchases: List<Purchase>) : TypeResult
     data class Failed(val result: PlayResult) : TypeResult
 }
+
+/** Carried in a lookup's reply ([ProviderReply.detail]): what an ack sweep over that commit has to acknowledge. */
+internal data class AckCandidates(val seq: Long, val purchases: List<Purchase>)
 
 internal data class EventEntry(val purchase: Purchase, val seq: Long, val type: ProductType?)
 
@@ -86,6 +93,8 @@ internal data class PlayState(
     /** A Play round trip finished (answer or failure) in this process. */
     val settled: Boolean = false,
     val ackInFlight: Set<String> = emptySet(),
+    /** Tokens Play confirmed acknowledging in this process. Only a re-drive skips them; a fresh sighting re-acks. */
+    val ackedTokens: Set<String> = emptySet(),
 )
 
 /**
@@ -122,7 +131,12 @@ internal class PlayReducer(config: EntitlementConfig) : ProviderReducer<PlayStat
             is PlayInput.QueryDone -> onQueryDone(s, input, o)
             is PlayInput.PurchasesUpdated -> onPurchasesUpdated(s, input, o)
             is PlayInput.ActionFailed -> onActionFailed(s, input, o)
-            is PlayInput.AckFinished -> s.copy(ackInFlight = s.ackInFlight - input.token)
+            is PlayInput.AckFinished -> s.copy(
+                ackInFlight = s.ackInFlight - input.token,
+                ackedTokens = if (input.acknowledged) s.ackedTokens + input.token else s.ackedTokens,
+            )
+            PlayInput.AckRedrive ->
+                acknowledge(s, retainedPurchases(s).filter { it.token !in s.ackedTokens }, o)
             is Input.RefreshRequested -> onRefreshRequested(s, input.requestId, o)
             is Input.RefreshCancelled -> s.copy(
                 queuedRequests = s.queuedRequests - input.requestId,
@@ -303,7 +317,16 @@ internal class PlayReducer(config: EntitlementConfig) : ProviderReducer<PlayStat
         // The lookup's own evidence travels with the reply: Restore reports what it found even if the connection
         // dropped right after and the view already shows grace.
         val pendingIds = knownIds(answered.values.flatten().filter { it.state == PurchaseState.PENDING })
-        lookup.waiters.forEach { o.replies += ProviderReply(it, complete, failure?.toFailure(), confirmedIds, pendingIds) }
+        // What the ack sweep must acknowledge for this commit: every owned, unacknowledged purchase the lookup saw.
+        val unacknowledged = AckCandidates(
+            seq = s.seq,
+            purchases = (answered.values.flatten() + eventsSinceStart.map { it.purchase })
+                .filter { it.isOwned && !it.acknowledged }
+                .distinctBy { it.token },
+        )
+        lookup.waiters.forEach {
+            o.replies += ProviderReply(it, complete, failure?.toFailure(), confirmedIds, pendingIds, unacknowledged)
+        }
         return next
     }
 

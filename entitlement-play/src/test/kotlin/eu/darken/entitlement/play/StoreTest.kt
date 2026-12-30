@@ -18,37 +18,6 @@ import kotlin.test.assertEquals
 import kotlin.test.assertIs
 import kotlin.test.assertTrue
 
-/** A scriptable BillingClient stand-in: the edge the real library wraps around BillingClient. */
-internal class FakeEdge : PlayEdge {
-    var post: (Input) -> Unit = {}
-    val connected = mutableListOf<Long>()
-    val answers = mutableMapOf<ProductType, suspend () -> Pair<PlayResult, List<Purchase>>>(
-        ONE_TIME to { PlayResult.OK to emptyList() },
-        SUBSCRIPTION to { PlayResult.OK to emptyList() },
-    )
-
-    override fun connect(connId: Long, post: (Input) -> Unit) {
-        this.post = post
-        connected += connId
-    }
-
-    override fun disconnect(connId: Long) {}
-
-    override suspend fun queryPurchases(type: ProductType) = answers.getValue(type)()
-
-    var ackAnswer: suspend () -> PlayResult = { PlayResult.OK }
-    val acked = mutableListOf<String>()
-
-    override suspend fun acknowledge(purchase: Purchase): PlayResult {
-        acked += purchase.token
-        return ackAnswer()
-    }
-
-    fun up() = post(PlayInput.ConnectionUp(connected.last()))
-    fun lose(result: PlayResult) = post(PlayInput.ConnectionLost(connected.last(), result))
-    fun purchase(vararg p: Purchase) = post(PlayInput.PurchasesUpdated(PlayResult.OK, p.toList()))
-}
-
 class FakeStorage(var record: Record = Record()) : RecordStorage {
     var failWrites = false
     var failedReads = 0
@@ -79,7 +48,7 @@ class StoreTest {
     private var slept = 0L
 
     private fun TestScope.store(
-        edge: FakeEdge,
+        edge: FakePort,
         storage: FakeStorage,
         onProState: (ProState) -> Unit = {},
     ) = playStore(
@@ -94,7 +63,7 @@ class StoreTest {
 
     @Test
     fun `a paying user with history is Pro before Play answers, and the gate does not wait`() = runTest {
-        val edge = FakeEdge()
+        val edge = FakePort(backgroundScope)
         val store = store(edge, FakeStorage(confirmedAt(base - DAY)))
         assertIs<ProBasis.Grace>((store.views.value.entitlement as Entitlement.Pro).basis)
         assertIs<ProDecision.Granted>(store.decide())
@@ -102,7 +71,7 @@ class StoreTest {
 
     @Test
     fun `without history the gate waits for the first answer`() = runTest {
-        val edge = FakeEdge()
+        val edge = FakePort(backgroundScope)
         edge.answers[SUBSCRIPTION] = { PlayResult.OK to listOf(owned(SUB_ID)) }
         val store = store(edge, FakeStorage())
         val decision = async { store.decide() }
@@ -114,7 +83,7 @@ class StoreTest {
 
     @Test
     fun `restore answers from the same state the gates read`() = runTest {
-        val edge = FakeEdge()
+        val edge = FakePort(backgroundScope)
         val store = store(edge, FakeStorage())
         edge.up()
         runCurrent()
@@ -131,7 +100,7 @@ class StoreTest {
 
     @Test
     fun `a purchase delivered after the connection died is not lost`() = runTest {
-        val edge = FakeEdge()
+        val edge = FakePort(backgroundScope)
         val storage = FakeStorage()
         val store = store(edge, storage)
         edge.up()
@@ -145,7 +114,7 @@ class StoreTest {
 
     @Test
     fun `a failed write keeps the in-memory answer and is retried`() = runTest {
-        val edge = FakeEdge()
+        val edge = FakePort(backgroundScope)
         val storage = FakeStorage(confirmedAt(base - DAY))
         val store = store(edge, storage)
         storage.failWrites = true
@@ -163,7 +132,7 @@ class StoreTest {
 
     @Test
     fun `a hanging query times out per type`() = runTest {
-        val edge = FakeEdge()
+        val edge = FakePort(backgroundScope)
         val store = store(edge, FakeStorage(confirmedAt(base - DAY)))
         edge.answers[ONE_TIME] = { CompletableDeferred<Nothing>().await() }
         edge.answers[SUBSCRIPTION] = { PlayResult(Codes.BILLING_UNAVAILABLE) to emptyList() }
@@ -175,7 +144,7 @@ class StoreTest {
 
     @Test
     fun `grace ends on its own`() = runTest {
-        val edge = FakeEdge()
+        val edge = FakePort(backgroundScope)
         val store = store(edge, FakeStorage(confirmedAt(base - 6 * DAY)))
         assertTrue(store.views.value.isPro)
         advanceTimeBy(DAY + 1_000L)
@@ -185,7 +154,7 @@ class StoreTest {
 
     @Test
     fun `grace that ran out during deep sleep is free at the next gate read`() = runTest {
-        val edge = FakeEdge()
+        val edge = FakePort(backgroundScope)
         val store = store(edge, FakeStorage(confirmedAt(base - 6 * DAY)))
         assertTrue(store.views.value.isPro)
         slept = 2 * DAY // the timer's delay() didn't run
@@ -198,7 +167,7 @@ class StoreTest {
 
     @Test
     fun `a throwing history sink doesn't stop the store or the acknowledgement`() = runTest {
-        val edge = FakeEdge()
+        val edge = FakePort(backgroundScope)
         edge.answers[SUBSCRIPTION] = { PlayResult.OK to listOf(owned(SUB_ID, acknowledged = false)) }
         val store = store(edge, FakeStorage(), onProState = { error("history store broken") })
         edge.up()
@@ -212,8 +181,8 @@ class StoreTest {
 
     @Test
     fun `a throwing query is a failed query, so the lookup finishes`() = runTest {
-        val edge = FakeEdge()
-        edge.answers[ONE_TIME] = { throw IllegalStateException("binder") }
+        val edge = FakePort(backgroundScope)
+        edge.queryThrows[ONE_TIME] = IllegalStateException("binder")
         val store = store(edge, FakeStorage(confirmedAt(base - DAY)))
         edge.up()
         runCurrent()
@@ -223,9 +192,9 @@ class StoreTest {
 
     @Test
     fun `a throwing acknowledge frees the token for the next sighting`() = runTest {
-        val edge = FakeEdge()
+        val edge = FakePort(backgroundScope)
         edge.answers[SUBSCRIPTION] = { PlayResult.OK to listOf(owned(SUB_ID, acknowledged = false)) }
-        edge.ackAnswer = { throw IllegalStateException("binder") }
+        edge.ackThrows = IllegalStateException("binder")
         val store = store(edge, FakeStorage())
         edge.up()
         runCurrent()
@@ -236,7 +205,7 @@ class StoreTest {
 
     @Test
     fun `a wedged write times out and is retried with the newest record`() = runTest {
-        val edge = FakeEdge()
+        val edge = FakePort(backgroundScope)
         val storage = FakeStorage()
         storage.wedgeWrites = true
         val store = store(edge, storage)
@@ -253,7 +222,7 @@ class StoreTest {
 
     @Test
     fun `history that couldn't be read at start is picked up by the retry`() = runTest {
-        val edge = FakeEdge()
+        val edge = FakePort(backgroundScope)
         val storage = FakeStorage(confirmedAt(base - DAY))
         storage.failedReads = 1
         val store = store(edge, storage)
@@ -265,7 +234,7 @@ class StoreTest {
 
     @Test
     fun `first-frame readers wait for the local history, not for Play`() = runTest {
-        val edge = FakeEdge()
+        val edge = FakePort(backgroundScope)
         val storage = FakeStorage(confirmedAt(base - DAY))
         val store = playStore(backgroundScope, CONFIG, edge, storage, clock = { base + testScheduler.currentTime }, hooks = TestHooks(), dispatcher = EmptyCoroutineContext)
         assertEquals(Entitlement.Free(FreeBasis.Loading), store.snapshot().entitlement)
@@ -277,7 +246,7 @@ class StoreTest {
 
     @Test
     fun `a confirmation arriving within the budget after a stale grace is granted`() = runTest {
-        val edge = FakeEdge()
+        val edge = FakePort(backgroundScope)
         edge.answers[SUBSCRIPTION] = { PlayResult.OK to listOf(owned(SUB_ID)) }
         val store = store(edge, FakeStorage(confirmedAt(base - 6 * DAY)))
         slept = 2 * DAY
@@ -289,7 +258,7 @@ class StoreTest {
 
     @Test
     fun `a device without Play billing is denied at once, not after the budget`() = runTest {
-        val edge = FakeEdge()
+        val edge = FakePort(backgroundScope)
         val store = store(edge, FakeStorage())
         edge.lose(PlayResult(Codes.BILLING_UNAVAILABLE))
         runCurrent()
@@ -300,7 +269,7 @@ class StoreTest {
 
     @Test
     fun `restore while billing can't connect answers unavailable at once`() = runTest {
-        val edge = FakeEdge()
+        val edge = FakePort(backgroundScope)
         val store = store(edge, FakeStorage())
         edge.lose(PlayResult(Codes.BILLING_UNAVAILABLE)) // waiting for the reconnect backoff
         runCurrent()
@@ -313,7 +282,7 @@ class StoreTest {
 
     @Test
     fun `a throwing derivation keeps the last view and never reaches the reader`() = runTest {
-        val edge = FakeEdge()
+        val edge = FakePort(backgroundScope)
         var broken = false
         val store = playStore(
             backgroundScope, CONFIG, edge, FakeStorage(confirmedAt(base - DAY)),
@@ -330,7 +299,7 @@ class StoreTest {
 
     @Test
     fun `unreadable history and a failing Play is unresolved, not denied`() = runTest {
-        val edge = FakeEdge()
+        val edge = FakePort(backgroundScope)
         val storage = FakeStorage(confirmedAt(base - DAY))
         storage.failedReads = 99
         val store = store(edge, storage)
@@ -343,7 +312,7 @@ class StoreTest {
 
     @Test
     fun `a failed derivation never grants, even if the last publication was Pro`() = runTest {
-        val edge = FakeEdge()
+        val edge = FakePort(backgroundScope)
         var broken = false
         val store = playStore(
             backgroundScope, CONFIG, edge, FakeStorage(confirmedAt(base - DAY)),
@@ -362,11 +331,11 @@ class StoreTest {
 
     @Test
     fun `a payment outcome that arrives with no screen listening reaches the next collector`() = runTest {
-        val edge = FakeEdge()
+        val edge = FakePort(backgroundScope)
         val store = store(edge, FakeStorage())
         edge.up()
         runCurrent()
-        edge.post(PlayInput.PurchasesUpdated(PlayResult(Codes.USER_CANCELED), emptyList()))
+        edge.purchasesUpdated(PlayResult(Codes.USER_CANCELED))
         runCurrent()
         assertEquals(Codes.USER_CANCELED, (store.outward.first() as PlayEffect.PurchaseFlowResult).result.code)
     }
@@ -378,7 +347,7 @@ class StoreTest {
         val storage = FakeStorage(confirmedAt(base - DAY))
         storage.failedReads = 1
         val store = playStore(
-            backgroundScope, CONFIG, FakeEdge(), storage,
+            backgroundScope, CONFIG, FakePort(backgroundScope), storage,
             clock = { if (broken) error("clock broken") else base + testScheduler.currentTime },
             hooks = hooks,
             dispatcher = EmptyCoroutineContext,
