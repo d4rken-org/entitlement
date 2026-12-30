@@ -20,12 +20,8 @@ import kotlin.coroutines.CoroutineContext
  * `Pro(Unlocked)`. The policy's history lives in memory only; the record is the durable source.
  */
 interface FossEntitlements : ProDisplay, ProGate {
-    /**
-     * The sponsor-return unlock: stores a record unless one exists, readable or not. True if a record is stored
-     * afterwards, created now or kept. False if that couldn't be confirmed: the record store failed or didn't answer in
-     * time, and a record may or may not have been written. Calling again is safe: an existing record is kept.
-     */
-    suspend fun persistUpgrade(): Boolean
+    /** The sponsor-return unlock: stores a record unless one exists, readable or not. */
+    suspend fun persistUpgrade(): FossUnlockResult
 
     companion object {
         /** Call once per process; the store starts at once. */
@@ -51,11 +47,26 @@ interface FossEntitlements : ProDisplay, ProGate {
     }
 }
 
+sealed interface FossUnlockResult {
+    /** A new record was stored by this call. */
+    data object Created : FossUnlockResult
+
+    /** A record was already stored, readable or not, and was kept. */
+    data object AlreadyUnlocked : FossUnlockResult
+
+    /**
+     * The record store failed or didn't answer in time: a record may or may not have been written. Calling again is
+     * safe, an existing record is kept.
+     */
+    data object NotConfirmed : FossUnlockResult
+}
+
 private class FossEntitlementsImpl(
     private val store: EntitlementStore<FossState>,
 ) : FossEntitlements, ProDisplay by store, ProGate by store {
-    override suspend fun persistUpgrade(): Boolean =
-        store.request(CREATE_TIMEOUT_MS) { FossInput.Create(it) }?.confirmedProducts?.isNotEmpty() == true
+    override suspend fun persistUpgrade(): FossUnlockResult =
+        store.request(CREATE_TIMEOUT_MS) { FossInput.Create(it) }?.detail as? FossUnlockResult
+            ?: FossUnlockResult.NotConfirmed
 
     private companion object {
         /** Outer bound only: the driver already bounds the create itself. */

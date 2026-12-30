@@ -18,8 +18,8 @@ interface FossRecordStore {
 
     /**
      * One atomic check-and-create on the raw key (one DataStore `edit`): an existing record, readable or not, is kept
-     * and returned; otherwise a record dated [nowMs] is written and returned. If the existence check fails it throws
-     * and writes nothing.
+     * and returned; otherwise a record dated [nowMs] is written and returned as `Present(nowMs)`, which is how the
+     * library tells a new unlock from a kept one. If the existence check fails it throws and writes nothing.
      */
     suspend fun createIfAbsent(nowMs: Long): FossRecord
 }

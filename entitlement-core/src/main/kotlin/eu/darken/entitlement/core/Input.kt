@@ -74,4 +74,6 @@ data class LookupReport(
     val failure: ProviderFailure?,
     val confirmedProducts: List<String> = emptyList(),
     val pendingProducts: List<String> = emptyList(),
+    /** See [ProviderReply.detail]. */
+    val detail: Any? = null,
 )

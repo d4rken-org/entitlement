@@ -102,7 +102,7 @@ class ProvidersTest {
     fun `FOSS - a read issued before an unlock can't revoke it`() {
         val e = foss()
         var s = e.run(Input.Hydrated(Record())) // Start issued read generation 0
-        s = e.reduce(s, FossInput.Created(1L, FossRecord.Present(5L)), now).state
+        s = e.reduce(s, FossInput.Created(1L, now, FossRecord.Present(5L)), now).state
         s = e.reduce(s, FossInput.Read(0, FossRecord.Absent), now).state // the slow read from before
         assertEquals(Entitlement.Pro(ProBasis.Unlocked), e.derive(s, now).entitlement)
     }

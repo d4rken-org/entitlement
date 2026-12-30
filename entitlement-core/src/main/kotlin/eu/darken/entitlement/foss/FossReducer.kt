@@ -24,7 +24,7 @@ internal sealed interface FossInput : Input {
     data class Create(val requestId: Long) : FossInput
 
     /** The create finished: what is stored now, or null if it failed or timed out (what is stored is unknown). */
-    data class Created(val requestId: Long, val record: FossRecord?) : FossInput
+    data class Created(val requestId: Long, val nowMs: Long, val record: FossRecord?) : FossInput
 }
 
 internal sealed interface FossEffect : Effect {
@@ -86,12 +86,19 @@ internal class FossReducer(private val unlockId: String = UNLOCK_ID) : ProviderR
             } else {
                 onRecord(bumped, input.record)
             }
-            val unlocked = input.record is FossRecord.Present || input.record == FossRecord.Undecodable
+            val result = when (val record = input.record) {
+                is FossRecord.Present ->
+                    if (record.upgradedAtMs == input.nowMs) FossUnlockResult.Created else FossUnlockResult.AlreadyUnlocked
+                FossRecord.Undecodable -> FossUnlockResult.AlreadyUnlocked
+                // Absent breaks the codec contract: nothing is known to be stored.
+                FossRecord.Absent, null -> FossUnlockResult.NotConfirmed
+            }
             val reply = ProviderReply(
                 input.requestId,
                 isComplete = input.record != null,
                 failure = null,
-                confirmedProducts = if (unlocked) listOf(unlockId) else emptyList(),
+                confirmedProducts = if (result != FossUnlockResult.NotConfirmed) listOf(unlockId) else emptyList(),
+                detail = result,
             )
             step.copy(replies = step.replies + reply)
         }
@@ -160,7 +167,7 @@ internal class FossDriver(
             }
             is FossEffect.CreateIfAbsent -> scope.launch {
                 val stored = attempt { withTimeoutOrNull(timeoutMs) { records.createIfAbsent(effect.nowMs) } }
-                post(FossInput.Created(effect.requestId, stored))
+                post(FossInput.Created(effect.requestId, effect.nowMs, stored))
             }
             else -> return false
         }

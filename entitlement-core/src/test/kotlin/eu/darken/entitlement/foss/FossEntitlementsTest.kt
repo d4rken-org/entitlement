@@ -39,7 +39,7 @@ class FossEntitlementsTest {
         )
         assertIs<ProDecision.Denied>(entitlements.decide())
 
-        assertTrue(entitlements.persistUpgrade())
+        assertEquals(FossUnlockResult.Created, entitlements.persistUpgrade())
         assertEquals(listOf(now), created)
         val decision = entitlements.decide()
         assertIs<ProDecision.Granted>(decision)
@@ -49,16 +49,20 @@ class FossEntitlementsTest {
     @Test
     fun `an existing record, even one that no longer decodes, is kept and counts as unlocked`() = runTest {
         val entitlements = entitlements(records(read = { FossRecord.Absent }, create = { FossRecord.Undecodable }))
-        assertTrue(entitlements.persistUpgrade())
+        assertEquals(FossUnlockResult.AlreadyUnlocked, entitlements.persistUpgrade())
         assertIs<ProDecision.Granted>(entitlements.decide())
+
+        val dated = entitlements(records(read = { FossRecord.Present(5L) }, create = { FossRecord.Present(5L) }))
+        assertEquals(FossUnlockResult.AlreadyUnlocked, dated.persistUpgrade())
+        assertEquals(5L, dated.decide().view.upgradedAtMs)
     }
 
     @Test
-    fun `a failing record store reports the unlock as not confirmed and keeps the answer it had`() = runTest {
+    fun `a failing record store reports the unlock as not confirmed, and the reread decides without waiting`() = runTest {
         val entitlements = entitlements(
             records(read = { FossRecord.Absent }, create = { throw java.io.IOException("locked") }),
         )
-        assertFalse(entitlements.persistUpgrade())
+        assertEquals(FossUnlockResult.NotConfirmed, entitlements.persistUpgrade())
         assertEquals(0L, testScheduler.currentTime) // answered by the store, not by running out of time
         val started = testScheduler.currentTime
         assertIs<ProDecision.Denied>(entitlements.decide())
@@ -71,7 +75,7 @@ class FossEntitlementsTest {
         val entitlements = entitlements(
             records(read = { stored }, create = { at -> stored = FossRecord.Present(at); awaitCancellation() }),
         )
-        assertFalse(entitlements.persistUpgrade())
+        assertEquals(FossUnlockResult.NotConfirmed, entitlements.persistUpgrade())
         assertTrue(testScheduler.currentTime < 10_000L) // the driver's bound, not the caller's
         runCurrent()
         assertIs<ProDecision.Granted>(entitlements.decide())
@@ -85,7 +89,7 @@ class FossEntitlementsTest {
             records(read = { stored }, create = { at -> FossRecord.Present(at).also { stored = it } }),
             { now }, EmptyCoroutineContext,
         )
-        assertTrue(entitlements.persistUpgrade())
+        assertEquals(FossUnlockResult.Created, entitlements.persistUpgrade())
         val decision = entitlements.decide()
         assertIs<ProDecision.Granted>(decision)
         assertEquals(Source.FOSS, decision.view.source)
@@ -120,7 +124,7 @@ class FossEntitlementsTest {
                 create = { at -> stored = FossRecord.Present(at); awaitCancellation() },
             ),
         )
-        assertFalse(entitlements.persistUpgrade())
+        assertEquals(FossUnlockResult.NotConfirmed, entitlements.persistUpgrade())
         val decision = async { entitlements.decide() }
         runCurrent()
         assertFalse(decision.isCompleted) // "no record" no longer holds, so the gate waits for the reread
@@ -132,7 +136,7 @@ class FossEntitlementsTest {
     fun `a read that a create made obsolete neither counts nor ends the read that replaced it`() {
         val reducer = FossReducer()
         var s = reducer.reduce(FossState(), Input.Start, now).state // read 0 out
-        s = reducer.reduce(s, FossInput.Created(1L, null), now).state // read 1 out
+        s = reducer.reduce(s, FossInput.Created(1L, now, null), now).state // read 1 out
         s = reducer.reduce(s, FossInput.Read(0, FossRecord.Absent), now).state
         assertTrue(s.reading)
         assertFalse(s.status.settled)
@@ -146,5 +150,12 @@ class FossEntitlementsTest {
         s = reducer.reduce(s, Input.RefreshCancelled(5L), now).state
         val effects = reducer.reduce(s, Input.Start, now).effects
         assertEquals(listOf<Any>(FossEffect.ReadRecord(0L)), effects)
+    }
+
+    @Test
+    fun `a record store that reports nothing stored after a create is not a confirmed unlock`() = runTest {
+        val entitlements = entitlements(records(read = { FossRecord.Absent }, create = { FossRecord.Absent }))
+        assertEquals(FossUnlockResult.NotConfirmed, entitlements.persistUpgrade())
+        assertFalse(entitlements.allows())
     }
 }
