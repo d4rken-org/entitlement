@@ -39,17 +39,21 @@ internal class Inbox {
     var post: (Input) -> Unit = {}
 }
 
-/** The connection whose setup succeeded and that nobody has declared lost since: the one new calls may use. */
+/** The connection the owner accepted and that nobody has declared lost since: the one new calls may use. */
 internal class LiveConnection {
     private val _current = MutableStateFlow<Connection?>(null)
     val current: StateFlow<Connection?> = _current
 
+    /** A connection declared dead never comes back, whatever order the threads run in. */
     fun up(connection: Connection) {
+        if (connection.dead.get()) return
         _current.value = connection
+        if (connection.dead.get()) _current.compareAndSet(connection, null)
     }
 
     /** Only [connection] itself: a replacement must not be dropped for its predecessor's death. */
     fun dead(connection: Connection) {
+        connection.dead.set(true)
         _current.compareAndSet(connection, null)
     }
 }
@@ -58,6 +62,7 @@ internal class LiveConnection {
 internal class Connection(val id: Long, val client: BillingClientPort.Client) {
     /** The setup callback and the setup timeout race; the first one decides, once. */
     val setupSettled = AtomicBoolean(false)
+    val dead = AtomicBoolean(false)
 }
 
 /** Never throws: diagnostics must not change what happens. Messages carry codes and types, never purchase data. */
@@ -84,7 +89,7 @@ internal class Diagnostics(private val hooks: EntitlementHooks) {
 /**
  * Play's effects. Every BillingClient call reports back through the inbox exactly once: its own callback, its
  * timeout, or the exception it threw, whichever comes first. Callbacks post synchronously from Play's thread, so
- * the owner sees a query result and a disconnect in the order Play delivered them.
+ * the owner sees a query result and a disconnect in the order Play delivered them (EdgeTest).
  */
 internal class PlayDriver(
     private val port: BillingClientPort,
@@ -109,8 +114,8 @@ internal class PlayDriver(
                 delay(effect.delayMs)
                 post(PlayInput.ReconnectDue(effect.connId))
             }
-            is PlayEffect.Acknowledge -> acks.enqueue(effect.purchase, state.seq)
-            is PlayEffect.PurchaseFlowResult -> Unit // for the purchase flow only; the store hands it out
+            is PlayEffect.Acknowledge -> acks.enqueue(effect.purchase, state.seq, effect.rescueFromMs)
+            is PlayEffect.PurchaseFlowResult -> Unit // an OutwardEvent: see EntitlementStore.outward
             else -> return false
         }
         return true
@@ -149,8 +154,8 @@ internal class PlayDriver(
         // A late answer for an attempt that already timed out is ignored; the backoff has taken over.
         if (!connection.setupSettled.compareAndSet(false, true)) return
         timeout.cancel()
+        // Live only once the owner accepts it (its lookup starts): until then no acknowledgement may use it.
         if (result.outcome == Outcome.OK) {
-            live.up(connection)
             post(PlayInput.ConnectionUp(connection.id))
         } else {
             post(PlayInput.ConnectionLost(connection.id, result))
@@ -177,6 +182,7 @@ internal class PlayDriver(
 
     private fun startQueries(lookupId: Long, connId: Long) {
         val connection = connections[connId]
+        connection?.let { live.up(it) }
         ProductType.entries.forEach { type ->
             if (connection == null) {
                 post(PlayInput.QueryDone(lookupId, type, TypeResult.Failed(PlayResult(Codes.SERVICE_DISCONNECTED, "no client"))))

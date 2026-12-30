@@ -8,12 +8,12 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 
-/** One run of the app's ack worker, in both modes the apps' workers already use. */
+/** One run of the app's ack worker. Input keys and modes are literals here: WorkManager persists them. */
 class AckWorkTest {
     private val now = 1_000_000L
 
-    private fun deadline(expiresAt: Long) = Data.Builder().putLong(AckWork.KEY_EXPIRES_AT, expiresAt).build()
-    private val periodic = Data.Builder().putString(AckWork.KEY_MODE, AckWork.MODE_PERIODIC).build()
+    private fun deadline(expiresAt: Long) = Data.Builder().putLong("purchase.ack.expiresAt", expiresAt).build()
+    private val periodic = Data.Builder().putString("purchase.ack.mode", "periodic").build()
 
     private val ListenableWorker.Result.kind: String get() = this::class.java.simpleName
 
@@ -41,10 +41,17 @@ class AckWorkTest {
     fun `a sweep that runs out of time is retried, never a success`() = runTest {
         assertEquals("Retry", AckWork.run(deadline(Long.MAX_VALUE), 0, { now }) { awaitCancellation() }.kind)
         assertEquals("Retry", AckWork.run(periodic, 0, { now }) { awaitCancellation() }.kind)
+        assertEquals("Failure", AckWork.run(periodic, 2, { now }) { awaitCancellation() }.kind)
     }
 
     @Test
-    fun `periodic mode - retried at most three times a period`() = runTest {
+    fun `an explicit deadline mode is the deadline mode`() = runTest {
+        val input = Data.Builder().putString("purchase.ack.mode", "deadline").putLong("purchase.ack.expiresAt", now).build()
+        assertEquals("Failure", AckWork.run(input, 0, { now }) { AckSweepResult.COMPLETE }.kind) // its deadline passed
+    }
+
+    @Test
+    fun `periodic mode - at most three attempts a period`() = runTest {
         assertEquals("Success", AckWork.run(periodic, 0, { now }) { AckSweepResult.COMPLETE }.kind)
         assertEquals("Failure", AckWork.run(periodic, 0, { now }) { AckSweepResult.PERMANENT_FAILURE }.kind)
         assertEquals("Retry", AckWork.run(periodic, 1, { now }) { AckSweepResult.RETRY }.kind)

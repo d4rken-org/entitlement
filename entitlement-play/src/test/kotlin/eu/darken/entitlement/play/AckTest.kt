@@ -120,16 +120,52 @@ class AckTest {
     }
 
     @Test
-    fun `BILLING_UNAVAILABLE ends the pass, and the re-drive tries again`() = runTest {
-        val port = portWith(unacked, iap = listOf(owned(IAP_ID, acknowledged = false)))
+    fun `BILLING_UNAVAILABLE ends the pass, the rest is released, and the re-drive acknowledges all of it`() = runTest {
+        val iap = owned(IAP_ID, acknowledged = false, purchaseTime = base - 120_000L)
+        val port = portWith(unacked, iap = listOf(iap))
         port.ackAnswer = { PlayResult(Codes.BILLING_UNAVAILABLE) }
-        stack(port)
+        val scheduler = FakeScheduler()
+        stack(port, scheduler)
         port.up()
         runCurrent()
         assertEquals(1, port.acked.size)
+        assertEquals(setOf(unacked.purchaseTime + 3 * DAY), scheduler.rescues.toSet()) // the skipped one is covered too
+        port.ackAnswer = { PlayResult.OK }
         advanceTimeBy(5 * 60_000L + 1L)
         runCurrent()
-        assertEquals(2, port.acked.size)
+        assertEquals(setOf(unacked.token, iap.token), port.acked.drop(1).toSet())
+    }
+
+    @Test
+    fun `the rescue deadline covers the newest purchase of a sighting`() = runTest {
+        val older = owned(IAP_ID, acknowledged = false, purchaseTime = base - 2 * DAY)
+        val scheduler = FakeScheduler()
+        val port = portWith(unacked, iap = listOf(older))
+        stack(port, scheduler)
+        port.up()
+        runCurrent()
+        assertEquals(listOf(unacked.purchaseTime + 3 * DAY, unacked.purchaseTime + 3 * DAY), scheduler.rescues)
+    }
+
+    @Test
+    fun `a cancellation from the scheduler itself doesn't hold the acknowledgement back`() = runTest {
+        val port = portWith(unacked)
+        stack(port, FakeScheduler().apply { fail = kotlinx.coroutines.CancellationException("future cancelled") })
+        port.up()
+        runCurrent()
+        assertEquals(listOf(unacked.token), port.acked)
+    }
+
+    @Test
+    fun `an acknowledgement that throws is reported without the exception's message`() = runTest {
+        val port = portWith(unacked)
+        port.ackThrows = IllegalStateException("failed for ${unacked.token}")
+        val hooks = TestHooks()
+        stack(port, hooks = hooks)
+        port.up()
+        runCurrent()
+        assertEquals(1, hooks.bugs.size)
+        assertFalse(unacked.token in hooks.reported(), hooks.reported())
     }
 
     @Test
@@ -163,24 +199,96 @@ class AckTest {
     @Test
     fun `a re-drive skips what Play confirmed and what is still running`(): Unit = with(Harness()) {
         val iap = owned(IAP_ID, acknowledged = false)
-        ready(iap = listOf(iap), sub = listOf(unacked))
+        val other = owned("legacy.pro", acknowledged = false)
+        ready(iap = listOf(iap), sub = listOf(unacked, other))
         clear()
         feed(PlayInput.AckFinished(unacked.token, acknowledged = true))
-        feed(PlayInput.AckFinished(iap.token, acknowledged = false))
+        feed(PlayInput.AckFinished(iap.token, acknowledged = false)) // `other` is still running
         feed(PlayInput.AckRedrive)
         assertEquals(listOf(iap.token), all<PlayEffect.Acknowledge>().map { it.purchase.token })
     }
 
+    @Test
+    fun `a lookup's reply names what it saw unacknowledged, also when the connection dropped right after`(): Unit =
+        with(Harness()) {
+            ready()
+            refresh(7L)
+            answer(SUBSCRIPTION, unacked, owned(IAP_ID), pending(IAP_ID, token = "p"))
+            lose(DISCONNECTED)
+            val detail = all<Effect.Reply>().single { it.requestId == 7L }.report.detail as AckCandidates
+            assertEquals(listOf(unacked.token), detail.purchases.map { it.token })
+        }
+
     // ---- the worker's sweep ----
 
+    /** The runner alone, on one live connection of [port], with no reducer acknowledging next to it. */
+    private fun TestScope.runner(port: FakePort, timings: PlayTimings = PlayTimings()): AckRunner {
+        val live = LiveConnection()
+        live.up(Connection(1L, port.newClient { _, _ -> }))
+        return AckRunner(backgroundScope, Inbox(), live, FakeScheduler(), Diagnostics(TestHooks()), timings)
+    }
+
+    private fun report(vararg purchases: Purchase, complete: Boolean = true) = LookupReport(
+        EntitlementView(Entitlement.Free(FreeBasis.NoHistory), settled = true, historyKnown = true, source = Source.PLAY),
+        complete,
+        null,
+        detail = AckCandidates(0L, purchases.toList()),
+    )
+
     @Test
-    fun `the sweep acknowledges what its lookup saw`() = runTest {
-        val port = portWith(unacked)
-        val stack = stack(port)
-        port.up()
+    fun `the sweep acknowledges every purchase its lookup saw`() = runTest {
+        val port = FakePort(backgroundScope)
+        val iap = owned(IAP_ID, acknowledged = false)
+        assertEquals(AckSweepResult.COMPLETE, runner(port).sweep { report(unacked, iap) })
+        assertEquals(listOf(unacked.token, iap.token), port.acked)
+    }
+
+    @Test
+    fun `the sweep counts an acknowledgement that finished while it waited, without repeating it`() = runTest {
+        val port = FakePort(backgroundScope)
+        val gate = CompletableDeferred<Unit>()
+        port.ackAnswer = {
+            gate.await()
+            PlayResult.OK
+        }
+        val runner = runner(port)
+        runner.enqueue(unacked, 0L)
         runCurrent()
-        assertEquals(AckSweepResult.COMPLETE, stack.ensureAllAcknowledged())
-        assertEquals(unacked.token, port.acked.last())
+        val sweep = async { runner.sweep { report(unacked) } }
+        runCurrent()
+        assertFalse(sweep.isCompleted)
+        assertEquals(1, port.acked.size) // the sweep waits for the lock instead of calling Play next to it
+        gate.complete(Unit)
+        assertEquals(AckSweepResult.COMPLETE, sweep.await())
+        assertEquals(1, port.acked.size)
+    }
+
+    @Test
+    fun `a sweep that can't get the lock in time says RETRY and leaves the lock usable`() = runTest {
+        val port = FakePort(backgroundScope)
+        var calls = 0
+        port.ackAnswer = { if (calls++ == 0) awaitCancellation() else PlayResult.OK }
+        val runner = runner(port, PlayTimings(sweepLockWaitMs = 1_000L, ackAttempts = 1))
+        runner.enqueue(owned(IAP_ID, acknowledged = false), 0L) // holds the lock for its 30 s attempt
+        runCurrent()
+        assertEquals(AckSweepResult.RETRY, runner.sweep { report(unacked) })
+        assertEquals(1_000L, testScheduler.currentTime)
+        advanceTimeBy(30_000L)
+        runCurrent()
+        assertEquals(AckSweepResult.COMPLETE, runner.sweep { report(unacked) })
+    }
+
+    @Test
+    fun `the sweep stops at BILLING_UNAVAILABLE and says RETRY`() = runTest {
+        val port = FakePort(backgroundScope)
+        port.ackAnswer = { PlayResult(Codes.BILLING_UNAVAILABLE) }
+        assertEquals(AckSweepResult.RETRY, runner(port).sweep { report(unacked, owned(IAP_ID, acknowledged = false)) })
+        assertEquals(1, port.acked.size)
+    }
+
+    @Test
+    fun `a sweep that fails unexpectedly says RETRY`() = runTest {
+        assertEquals(AckSweepResult.RETRY, runner(FakePort(backgroundScope)).sweep { error("refresh broken") })
     }
 
     @Test
@@ -219,24 +327,6 @@ class AckTest {
         assertEquals(AckSweepResult.PERMANENT_FAILURE, stack.ensureAllAcknowledged())
     }
 
-    @Test
-    fun `the sweep waits for an acknowledgement that is already running`() = runTest {
-        val port = portWith(unacked)
-        val gate = CompletableDeferred<Unit>()
-        port.ackAnswer = {
-            gate.await()
-            PlayResult.OK
-        }
-        val stack = stack(port)
-        port.up()
-        runCurrent()
-        val sweep = async { stack.ensureAllAcknowledged() }
-        runCurrent()
-        assertFalse(sweep.isCompleted)
-        gate.complete(Unit)
-        assertEquals(AckSweepResult.COMPLETE, sweep.await())
-    }
-
     // ---- the periodic sweep ----
 
     @Test
@@ -244,6 +334,7 @@ class AckTest {
         val off = FakeScheduler()
         stack(portWith(), off)
         assertEquals(0, off.periodic)
+        assertEquals(1, off.disarmed) // a sweep an earlier version armed stops
 
         val on = FakeScheduler().apply { fail = IllegalStateException("WorkManager broken") }
         val stack = stack(portWith(), on, config = CONFIG.copy(periodicAckSweep = true))

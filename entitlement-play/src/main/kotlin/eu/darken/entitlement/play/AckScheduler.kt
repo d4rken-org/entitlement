@@ -16,7 +16,7 @@ import java.util.concurrent.TimeUnit
 
 /**
  * The persistent acknowledgement safety net: the app's ack worker, enqueued with WorkManager, sweeps for
- * unacknowledged purchases if the process dies before acknowledging one (Play refunds after 3 days).
+ * unacknowledged purchases if the process dies before acknowledging one.
  */
 internal interface AckScheduler {
     /** A purchase flow is about to open: watch for its purchase once the user is likely out of the Play sheet. */
@@ -27,12 +27,16 @@ internal interface AckScheduler {
 
     /** Sweep every 12 hours, for purchases made outside the app. */
     suspend fun armPeriodicSweep()
+
+    /** Stop the periodic sweep, if an earlier start armed it. */
+    suspend fun disarmPeriodicSweep()
 }
 
 /** Where requests go: WorkManager in production. */
 internal interface WorkEnqueuer {
     suspend fun enqueue(name: String, policy: ExistingWorkPolicy, request: OneTimeWorkRequest)
     suspend fun enqueuePeriodic(name: String, policy: ExistingPeriodicWorkPolicy, request: PeriodicWorkRequest)
+    suspend fun cancel(name: String)
 }
 
 internal class WorkManagerEnqueuer(private val workManager: () -> WorkManager) : WorkEnqueuer {
@@ -43,12 +47,15 @@ internal class WorkManagerEnqueuer(private val workManager: () -> WorkManager) :
     override suspend fun enqueuePeriodic(name: String, policy: ExistingPeriodicWorkPolicy, request: PeriodicWorkRequest) {
         workManager().enqueueUniquePeriodicWork(name, policy, request).await()
     }
+
+    override suspend fun cancel(name: String) {
+        workManager().cancelUniqueWork(name).await()
+    }
 }
 
 /**
- * WorkManager persists the unique-work names, the worker's class name and the input keys with every request, so all
- * of them stay as the apps had them: work enqueued by an app version from before the library runs on this one, and
- * the reverse after a rollback.
+ * WorkManager persists the unique-work names, the worker's class name and the input keys with every request, so they
+ * must not change: work enqueued by one app version runs on the next and after a rollback. Pinned by AckSchedulerTest.
  */
 internal class WorkManagerAckScheduler(
     private val enqueuer: WorkEnqueuer,
@@ -82,11 +89,15 @@ internal class WorkManagerAckScheduler(
             .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, BACKOFF_DELAY_MS, TimeUnit.MILLISECONDS)
             .setInputData(Data.Builder().putString(AckWork.KEY_MODE, AckWork.MODE_PERIODIC).build())
             .build()
-        bounded { enqueuer.enqueuePeriodic("$appId.gplay.purchase-ack.periodic", ExistingPeriodicWorkPolicy.UPDATE, request) }
+        bounded { enqueuer.enqueuePeriodic(periodicName, ExistingPeriodicWorkPolicy.UPDATE, request) }
     }
 
+    override suspend fun disarmPeriodicSweep() = bounded { enqueuer.cancel(periodicName) }
+
+    private val periodicName get() = "$appId.gplay.purchase-ack.periodic"
+
     private suspend fun arm(name: String, policy: ExistingWorkPolicy, expiresAtMs: Long, initialDelayMs: Long) {
-        // Play has already refunded such a purchase, or is about to: a sweep can't help.
+        // Past the deadline a sweep can't help.
         if (expiresAtMs <= clock()) return
         val request = OneTimeWorkRequest.Builder(workerClass)
             .setConstraints(CONNECTED)
@@ -104,7 +115,7 @@ internal class WorkManagerAckScheduler(
     }
 
     companion object {
-        /** Play refunds a purchase that isn't acknowledged within 3 days. */
+        /** Play refunds a purchase that isn't acknowledged within 3 days (Play Billing docs, "Process purchases"). */
         const val ACK_DEADLINE_MS = 3 * 24 * 60 * 60 * 1000L
         const val LAUNCH_DELAY_MS = 30 * 60 * 1000L
         const val RESCUE_DELAY_MS = 60 * 1000L

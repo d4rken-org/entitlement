@@ -19,7 +19,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
 
-/** The requests the safety net enqueues: names, policies and input keys as the apps' own schedulers had them. */
+/** The requests the safety net enqueues. Names and input keys are literals here: WorkManager persists them. */
 @OptIn(ExperimentalCoroutinesApi::class)
 class AckSchedulerTest {
     private val now = 1_000_000L
@@ -30,15 +30,24 @@ class AckSchedulerTest {
 
     private class Enqueued(val name: String, val policy: Any, val request: WorkRequest)
 
-    private class RecordingEnqueuer(var hang: Boolean = false) : WorkEnqueuer {
+    private class RecordingEnqueuer(var hang: Boolean = false, var throws: Exception? = null) : WorkEnqueuer {
         val enqueued = mutableListOf<Enqueued>()
-        override suspend fun enqueue(name: String, policy: ExistingWorkPolicy, request: OneTimeWorkRequest) {
+        val cancelled = mutableListOf<String>()
+        private suspend fun behave() {
             if (hang) awaitCancellation()
+            throws?.let { throw it }
+        }
+        override suspend fun enqueue(name: String, policy: ExistingWorkPolicy, request: OneTimeWorkRequest) {
+            behave()
             enqueued += Enqueued(name, policy, request)
         }
         override suspend fun enqueuePeriodic(name: String, policy: ExistingPeriodicWorkPolicy, request: PeriodicWorkRequest) {
-            if (hang) awaitCancellation()
+            behave()
             enqueued += Enqueued(name, policy, request)
+        }
+        override suspend fun cancel(name: String) {
+            behave()
+            cancelled += name
         }
     }
 
@@ -60,7 +69,7 @@ class AckSchedulerTest {
         assertEquals("eu.darken.app.gplay.purchase-ack.launch.v1", work.name)
         assertEquals(ExistingWorkPolicy.REPLACE, work.policy)
         assertEquals(30 * 60_000L, work.request.workSpec.initialDelay)
-        assertEquals(now + 3 * 24 * 60 * 60_000L, work.request.workSpec.input.getLong(AckWork.KEY_EXPIRES_AT, 0L))
+        assertEquals(now + 3 * 24 * 60 * 60_000L, work.request.workSpec.input.getLong("purchase.ack.expiresAt", 0L))
         assertCommon(work.request)
     }
 
@@ -72,7 +81,7 @@ class AckSchedulerTest {
         assertEquals("eu.darken.app.gplay.purchase-ack.rescue.v1", work.name)
         assertEquals(ExistingWorkPolicy.KEEP, work.policy)
         assertEquals(60_000L, work.request.workSpec.initialDelay)
-        assertEquals(now + 60_000L, work.request.workSpec.input.getLong(AckWork.KEY_EXPIRES_AT, 0L))
+        assertEquals(now + 60_000L, work.request.workSpec.input.getLong("purchase.ack.expiresAt", 0L))
         assertCommon(work.request)
     }
 
@@ -91,14 +100,36 @@ class AckSchedulerTest {
         assertEquals("eu.darken.app.gplay.purchase-ack.periodic", work.name)
         assertEquals(ExistingPeriodicWorkPolicy.UPDATE, work.policy)
         assertEquals(12 * 60 * 60_000L, work.request.workSpec.intervalDuration)
-        assertEquals(AckWork.MODE_PERIODIC, work.request.workSpec.input.getString(AckWork.KEY_MODE))
+        assertEquals("periodic", work.request.workSpec.input.getString("purchase.ack.mode"))
         assertCommon(work.request)
+    }
+
+    @Test
+    fun `a disabled periodic sweep is cancelled by its name`() = runTest {
+        val enqueuer = RecordingEnqueuer()
+        scheduler(enqueuer).disarmPeriodicSweep()
+        assertEquals(listOf("eu.darken.app.gplay.purchase-ack.periodic"), enqueuer.cancelled)
     }
 
     @Test
     fun `an enqueue that never settles fails after 10 s instead of hanging`() = runTest {
         val scheduler = scheduler(RecordingEnqueuer(hang = true))
+        for (arm in listOf<suspend () -> Unit>(
+            { scheduler.armRescue(now + 60_000L) },
+            { scheduler.armLaunchWatch() },
+            { scheduler.armPeriodicSweep() },
+            { scheduler.disarmPeriodicSweep() },
+        )) {
+            val started = testScheduler.currentTime
+            assertFailsWith<IllegalStateException> { arm() }
+            assertEquals(started + 10_000L, testScheduler.currentTime)
+        }
+    }
+
+    @Test
+    fun `an enqueue that throws reaches the caller`() = runTest {
+        val scheduler = scheduler(RecordingEnqueuer(throws = IllegalStateException("WorkManager not initialized")))
         assertFailsWith<IllegalStateException> { scheduler.armRescue(now + 60_000L) }
-        assertEquals(10_000L, testScheduler.currentTime)
+        assertFailsWith<IllegalStateException> { scheduler.armPeriodicSweep() }
     }
 }

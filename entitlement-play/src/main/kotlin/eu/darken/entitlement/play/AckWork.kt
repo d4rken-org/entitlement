@@ -6,19 +6,19 @@ import kotlinx.coroutines.withTimeoutOrNull
 
 internal enum class AckSweepResult { COMPLETE, RETRY, PERMANENT_FAILURE }
 
-/** What the app's ack worker does with one run: the input keys and modes the apps' workers already use. */
+/** What the app's ack worker does with one run. */
 internal object AckWork {
     const val KEY_EXPIRES_AT = "purchase.ack.expiresAt"
 
-    /** Absent means [MODE_DEADLINE], so requests enqueued by app versions without the periodic sweep keep working. */
+    /** Absent means [MODE_DEADLINE]. */
     const val KEY_MODE = "purchase.ack.mode"
     const val MODE_DEADLINE = "deadline"
     const val MODE_PERIODIC = "periodic"
 
-    /** Below WorkManager's 10-minute limit, enough for a connection wait plus the inline ack retries. */
+    /** Below WorkManager's 10-minute execution limit; a sweep that runs over is a retry. */
     const val SWEEP_TIMEOUT_MS = 4 * 60 * 1000L
 
-    /** A periodic run retries within its period at most this often; the next period is the next retry. */
+    /** Attempts per period; the next period is the next retry. */
     const val PERIODIC_MAX_ATTEMPTS = 3
 
     suspend fun run(
@@ -41,7 +41,7 @@ internal object AckWork {
             }
         }
         val expiresAt = input.getLong(KEY_EXPIRES_AT, 0L)
-        // Past Play's refund deadline, or malformed: retrying can't help. failure() lets a later KEEP enqueue anew.
+        // Past the deadline, or malformed: retrying can't help.
         if (expiresAt <= 0L || now() >= expiresAt) return ListenableWorker.Result.failure()
         return when (bounded()) {
             AckSweepResult.COMPLETE -> ListenableWorker.Result.success()

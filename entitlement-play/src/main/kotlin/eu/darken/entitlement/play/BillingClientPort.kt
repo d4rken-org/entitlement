@@ -10,10 +10,7 @@ import com.android.billingclient.api.QueryPurchasesParams
 import eu.darken.entitlement.ProductType
 import com.android.billingclient.api.Purchase as PlayPurchase
 
-/**
- * The BillingClient boundary, as thin as BillingClient itself: callbacks, not suspension, so the driver can post each
- * answer from Play's own callback thread and the owner sees query results and disconnects in Play's order.
- */
+/** The BillingClient boundary, as thin as BillingClient itself: callbacks, not suspension (see [PlayDriver]). */
 internal interface BillingClientPort {
     /** A new client; [onPurchasesUpdated] receives every purchase update of its lifetime. */
     fun newClient(onPurchasesUpdated: (PlayResult, List<Purchase>) -> Unit): Client
