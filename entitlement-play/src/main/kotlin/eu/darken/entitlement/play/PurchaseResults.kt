@@ -68,7 +68,10 @@ sealed interface LaunchResult {
     /** Play said already owned, and the silent restore didn't find it: [cause] says why. */
     data class AlreadyOwnedUnreconciled(val cause: BillingFailure) : LaunchResult
 
-    /** Play cancelled the launch before showing the sheet. Nothing to tell the user. */
+    /**
+     * Play cancelled the launch, or the screen it started from closed before the sheet could open. Nothing to tell the
+     * user.
+     */
     data object Cancelled : LaunchResult
 
     data class Failed(val cause: BillingFailure) : LaunchResult

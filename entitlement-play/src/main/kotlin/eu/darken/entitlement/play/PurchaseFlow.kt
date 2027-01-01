@@ -15,6 +15,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -23,6 +25,8 @@ import kotlinx.coroutines.flow.mapNotNull
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import java.util.Collections
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.CoroutineContext
@@ -33,7 +37,6 @@ import kotlin.coroutines.resume
  * accepted, like acknowledgements; their failures reach it as [PlayInput.ActionFailed] / [PlayInput.LaunchReturned].
  */
 internal class PurchaseFlow(
-    /** The app's scope: a launch outlives the screen that started it. */
     private val scope: CoroutineScope,
     private val config: EntitlementConfig,
     private val store: EntitlementStore<PlayState>,
@@ -42,13 +45,15 @@ internal class PurchaseFlow(
     private val scheduler: AckScheduler,
     private val diagnostics: Diagnostics,
     private val timings: PlayTimings,
-    /** Where launchBillingFlow runs: the main thread (BillingClient docs). */
     private val main: CoroutineContext,
 ) {
     private val _busy = MutableStateFlow<BusyState>(BusyState.Idle)
     val busy: StateFlow<BusyState> = _busy.asStateFlow()
 
     private val launchIds = AtomicLong(1L)
+
+    // Not ConcurrentHashMap.newKeySet(): that is API 24, and minSdk is 23.
+    private val reportedMisuse: MutableSet<String> = Collections.newSetFromMap(ConcurrentHashMap())
 
     val outcomes: Flow<PurchaseOutcome> = store.outward.mapNotNull { (it as? PlayEffect.PurchaseFlowResult)?.toOutcome() }
 
@@ -99,66 +104,102 @@ internal class PurchaseFlow(
     private suspend fun launchHolding(activity: Activity, launch: SheetLaunch): LaunchResult {
         val check = purchaseCheck(launch.product, store.refresh(timings.launchCheckMs))
         if (check != PurchaseCheck.Clear) return LaunchResult.Blocked(check)
+        armLaunchWatch()
+        val ready = when (val prepared = withTimeoutOrNull(timings.launchMs) { prepare(launch) }) {
+            null -> return LaunchResult.Failed(BillingFailure.Timeout)
+            is Prepared.Done -> return prepared.result
+            is Prepared.Ready -> prepared
+        }
+        // Not under the timeout: once the call ran, the sheet may be open, and what it returned must be acted on.
+        val result = when (val committed = withContext(main) { commit(activity, launch, ready) }) {
+            is Committed.Done -> return committed.result
+            is Committed.Returned -> committed.result
+        }
+        val unavailable = LaunchResult.Failed(BillingFailure.OfferUnavailable(launch.product, launch.offer))
+        return when (result.outcome) {
+            Outcome.OK -> LaunchResult.SheetShown(launch.id)
+            Outcome.CANCELLED -> LaunchResult.Cancelled
+            Outcome.ITEM_UNAVAILABLE -> unavailable
+            Outcome.ALREADY_OWNED -> {
+                _busy.value = BusyState.Restoring(launch.product)
+                alreadyOwnedResult(launch.product, store.refresh(timings.ownedRestoreMs)) { store.snapshot() }
+            }
+            else -> {
+                if (result.code == Codes.DEVELOPER_ERROR) diagnostics.bug(IllegalStateException("Play rejected a launch: code=${result.code}"))
+                LaunchResult.Failed(result.toFailure().toBillingFailure())
+            }
+        }
+    }
+
+    /** Awaited: the net must be in WorkManager before the sheet can open, in case the process dies around it. */
+    private suspend fun armLaunchWatch() {
         try {
-            // Awaited before the sheet can open: the net must be in WorkManager if the process dies around the sheet.
             scheduler.armLaunchWatch()
         } catch (e: CancellationException) {
-            throw e
+            // The enqueue's own cancellation is a failure to arm; only this launch's cancellation ends it.
+            currentCoroutineContext().ensureActive()
+            diagnostics.log(LogPriority.WARN) { "arming the launch watch was cancelled" }
         } catch (e: Exception) {
             diagnostics.log(LogPriority.WARN) { "arming the launch watch failed: ${e::class.java.name}" }
         }
-        val opened = withTimeoutOrNull(timings.launchMs) { open(activity, launch) }
-            ?: return LaunchResult.Failed(BillingFailure.Timeout)
-        if (opened !is Opened.AlreadyOwned) return (opened as Opened.Done).result
-        _busy.value = BusyState.Restoring(launch.product)
-        return alreadyOwnedResult(launch.product, store.refresh(timings.ownedRestoreMs)) { store.snapshot() }
     }
 
-    private sealed interface Opened {
-        data class Done(val result: LaunchResult) : Opened
-        data object AlreadyOwned : Opened
+    private sealed interface Prepared {
+        data class Done(val result: LaunchResult) : Prepared
+        class Ready(val details: Details, val offerToken: String?) : Prepared
     }
 
-    private suspend fun open(activity: Activity, launch: SheetLaunch): Opened {
+    private suspend fun prepare(launch: SheetLaunch): Prepared {
         val target = launch.product
-        val unavailable = Opened.Done(LaunchResult.Failed(BillingFailure.OfferUnavailable(target, launch.offer)))
         val answer = details(target.type, listOf(target))
-        if (answer is TypeDetails.Failed) return Opened.Done(LaunchResult.Failed(answer.cause))
-        val details = (answer as TypeDetails.Answered).details[target] ?: return unavailable
-        val token = launch.offer?.let { offer ->
-            // Never guess: an absent offer (withheld) and an ambiguous duplicate both leave the price unknown.
-            details.offers.singleOrNull { it.matches(offer) }?.offerToken ?: return unavailable.also {
-                diagnostics.log(LogPriority.WARN) {
-                    "offer ${offer.basePlanId}/${offer.offerId} unavailable for ${target.id}, " +
-                        "available=${details.offers.map { "${it.basePlanId}/${it.offerId}" }}"
-                }
+        if (answer is TypeDetails.Failed) return Prepared.Done(LaunchResult.Failed(answer.cause))
+        val details = (answer as TypeDetails.Answered).details[target]
+        // Only what offers() would list.
+        if (details == null || productOffers(target, details).none { it.offer == launch.offer }) {
+            diagnostics.log(LogPriority.WARN) {
+                "${target.id} ${launch.offer?.let { "${it.basePlanId}/${it.offerId} " } ?: ""}unavailable, " +
+                    "offers=${details?.offers?.map { "${it.basePlanId}/${it.offerId}" }}"
             }
+            return Prepared.Done(LaunchResult.Failed(BillingFailure.OfferUnavailable(target, launch.offer)))
         }
-        val startSeq = store.providerState.seq
-        val connection = live.await(inbox)
-        val result = withContext(main) {
-            val returned = try {
-                connection.client.launchBillingFlow(activity, details, token)
-            } catch (e: Exception) {
-                diagnostics.bug(sanitized("launchBillingFlow threw", e))
-                return@withContext PlayDriver.threw("launchBillingFlow", e)
-            }
-            // Posted before the main thread runs anything else, so it reaches the owner before the purchase update that
-            // ends this sheet (or repeats this failure).
-            inbox.post(PlayInput.LaunchReturned(launch, returned, startSeq, connection.id))
-            if (returned.killsConnection) live.dead(connection)
-            returned
+        val token = launch.offer?.let { offer -> details.offers.single { it.matches(offer) }.offerToken }
+        live.await(inbox)
+        return Prepared.Ready(details, token)
+    }
+
+    private sealed interface Committed {
+        data class Done(val result: LaunchResult) : Committed
+        data class Returned(val result: PlayResult) : Committed
+    }
+
+    /** On the main thread and without suspending, so the call directly follows the last look at the owner's state. */
+    private fun commit(activity: Activity, launch: SheetLaunch, ready: Prepared.Ready): Committed {
+        val connection = live.current.value
+            ?: return Committed.Done(LaunchResult.Failed(BillingFailure.ServiceUnavailable))
+        // One read: the lookup's completeness and what the view says must come from the same step.
+        val (state, view) = store.providerView()
+            ?: return Committed.Done(LaunchResult.Blocked(PurchaseCheck.CouldNotVerify(BillingFailure.Internal(Codes.ERROR, ""))))
+        // The view only vouches while the latest complete lookup is the live connection's: after a reconnect whose
+        // lookup hasn't answered, or a newer partial one, "nothing owned" means "not known".
+        val last = state.lastLookup
+        if (!state.connUp || state.connId != connection.id || last == null || !last.isComplete || last.connId != connection.id) {
+            return Committed.Done(LaunchResult.Blocked(PurchaseCheck.CouldNotVerify(BillingFailure.ServiceUnavailable)))
         }
-        return when (result.outcome) {
-            Outcome.OK -> Opened.Done(LaunchResult.SheetShown(launch.id))
-            Outcome.ALREADY_OWNED -> Opened.AlreadyOwned
-            Outcome.CANCELLED -> Opened.Done(LaunchResult.Cancelled)
-            Outcome.ITEM_UNAVAILABLE -> unavailable
-            else -> {
-                if (result.outcome == Outcome.PERMANENT) diagnostics.bug(IllegalStateException("Play rejected a launch: code=${result.code}"))
-                Opened.Done(LaunchResult.Failed(result.toFailure().toBillingFailure()))
-            }
+        // What the owner learned since the check counts too: a purchase or pending payment that arrived meanwhile.
+        blockers(launch.product, view).let { if (it != PurchaseCheck.Clear) return Committed.Done(LaunchResult.Blocked(it)) }
+        // A screen closed during the preparation; the user starts again from the one that replaced it.
+        if (!connection.client.canHost(activity)) return Committed.Done(LaunchResult.Cancelled)
+        val startSeq = state.seq
+        val returned = try {
+            connection.client.launchBillingFlow(activity, ready.details, ready.offerToken)
+        } catch (e: Exception) {
+            diagnostics.bug(sanitized("launchBillingFlow threw", e))
+            return Committed.Done(LaunchResult.Failed(PlayDriver.threw("launchBillingFlow", e).toFailure().toBillingFailure()))
         }
+        // Before the main looper runs PBL 8.3's repeat of this failure to the purchases listener.
+        inbox.post(PlayInput.LaunchReturned(launch, returned, startSeq, connection.id))
+        if (returned.killsConnection) live.dead(connection)
+        return Committed.Returned(returned)
     }
 
     private sealed interface TypeDetails {
@@ -169,17 +210,14 @@ internal class PurchaseFlow(
 
     /** One product details query; [products] are all of [type]. */
     private suspend fun details(type: ProductType, products: List<ProProduct>): TypeDetails {
-        val startSeq = store.providerState.seq
         val connection = live.await(inbox)
         val (result, answer) = query(connection, type, products.map { it.id })
             ?: return TypeDetails.Failed(BillingFailure.Internal(Codes.ERROR, "queryProductDetails threw"))
         if (result.outcome != Outcome.OK) {
-            inbox.post(PlayInput.ActionFailed(result, startSeq, connection.id))
-            if (result.killsConnection) live.dead(connection)
             diagnostics.log(LogPriority.WARN) { "product details for $type failed: code=${result.code}" }
             // Merchandising (region, account, pulled product), not a defect.
             if (result.outcome == Outcome.ITEM_UNAVAILABLE) return TypeDetails.Answered(products.associateWith { null })
-            if (result.outcome == Outcome.PERMANENT) diagnostics.bug(IllegalStateException("Play rejected product details: code=${result.code}"))
+            if (result.code == Codes.DEVELOPER_ERROR) diagnostics.bug(IllegalStateException("Play rejected product details: code=${result.code}"))
             return TypeDetails.Failed(result.toFailure().toBillingFailure())
         }
         answer.unfetched.forEach { diagnostics.log(LogPriority.WARN) { "Play did not fetch ${it.productId} (${it.type}): status=${it.status}" } }
@@ -193,7 +231,6 @@ internal class PurchaseFlow(
             .forEach { diagnostics.log(LogPriority.WARN) { "skipping unrequested product ${it.productId} (${it.type})" } }
         return TypeDetails.Answered(
             products.associateWith { p ->
-                // Exactly one: with several, which one Play meant is unknown, and a guess sells the wrong product.
                 val matches = answer.details.filter { it.productId == p.id && it.type == p.type }
                 matches.singleOrNull().also {
                     if (it == null) diagnostics.log(LogPriority.WARN) { "expected 1 detail for ${p.id}, got ${matches.size}" }
@@ -202,14 +239,21 @@ internal class PurchaseFlow(
         )
     }
 
-    /** Null if the call threw. */
-    private suspend fun query(connection: Connection, type: ProductType, ids: List<String>): Pair<PlayResult, DetailsAnswer>? =
-        suspendCancellableCoroutine { cont ->
+    /** Null if the call threw. A failure reaches the owner even when nobody waits for the answer any more. */
+    private suspend fun query(connection: Connection, type: ProductType, ids: List<String>): Pair<PlayResult, DetailsAnswer>? {
+        val startSeq = store.providerState.seq
+        return suspendCancellableCoroutine { cont ->
             // A second callback, or one after a throw, is a no-op.
             val answered = AtomicBoolean(false)
             try {
                 connection.client.queryProductDetails(type, ids) { result, answer ->
-                    if (answered.compareAndSet(false, true)) cont.resume(result to answer)
+                    if (answered.compareAndSet(false, true)) {
+                        if (result.outcome != Outcome.OK) {
+                            inbox.post(PlayInput.ActionFailed(result, startSeq, connection.id))
+                            if (result.killsConnection) live.dead(connection)
+                        }
+                        cont.resume(result to answer)
+                    }
                 }
             } catch (e: Exception) {
                 if (answered.compareAndSet(false, true)) {
@@ -218,8 +262,9 @@ internal class PurchaseFlow(
                 }
             }
         }
+    }
 
-    /** A target the app didn't configure, or an offer its product doesn't have: the app's defect, reported once here. */
+    /** A target the app didn't configure, or an offer its product doesn't have: the app's defect, reported once each. */
     private fun misuse(target: ProProduct, offer: Offer?, launching: Boolean): BillingFailure? {
         val problem = when {
             target !in config.products -> "${target.id} is not a configured product"
@@ -228,14 +273,14 @@ internal class PurchaseFlow(
             target.type == ProductType.ONE_TIME && offer != null -> "${target.id} is a one-time product, it has no offers"
             else -> null
         } ?: return null
-        diagnostics.bug(IllegalArgumentException(problem))
+        if (reportedMisuse.add(problem)) diagnostics.bug(IllegalArgumentException(problem))
         return BillingFailure.DeveloperError(Codes.DEVELOPER_ERROR, problem)
     }
 }
 
 private fun OfferDetails.matches(offer: Offer) = basePlanId == offer.basePlanId && offerId == offer.offerId
 
-/** What [product] can be sold as, from its one detail. */
+/** What [product] can be sold as, from its one detail. Never a guess: an offer Play lists twice is not sold. */
 internal fun productOffers(product: ProProduct, details: Details?): List<ProductOffer> = when {
     details == null -> emptyList()
     product.type == ProductType.ONE_TIME -> listOfNotNull(details.oneTimePrice?.let { ProductOffer(product, null, it, null, false) })
@@ -253,14 +298,17 @@ internal fun productOffers(product: ProProduct, details: Details?): List<Product
 internal fun purchaseCheck(target: ProProduct, report: LookupReport?): PurchaseCheck {
     if (report == null) return PurchaseCheck.CouldNotVerify(BillingFailure.Timeout)
     if (!report.isComplete) return PurchaseCheck.CouldNotVerify(report.failure.toBillingFailure())
-    val v = report.view
-    return when {
-        report.pendingProducts.isNotEmpty() || v.pending.any { it.product != null } -> PurchaseCheck.PaymentPending
-        report.confirmedProducts.isNotEmpty() || v.owned.any { it.product != null } -> PurchaseCheck.AlreadyPro(v)
+    return blockers(target, report.view, report.pendingProducts.isNotEmpty(), report.confirmedProducts.isNotEmpty())
+}
+
+/** What [v] says against buying [target]; [pending] and [confirmed]: a lookup's own findings beyond [v]. */
+internal fun blockers(target: ProProduct, v: EntitlementView, pending: Boolean = false, confirmed: Boolean = false): PurchaseCheck =
+    when {
+        pending || v.pending.any { it.product != null } -> PurchaseCheck.PaymentPending
+        confirmed || v.owned.any { it.product != null } -> PurchaseCheck.AlreadyPro(v)
         target.type == ProductType.ONE_TIME && v.hasAutoRenewing -> PurchaseCheck.RenewingSubscription
         else -> PurchaseCheck.Clear
     }
-}
 
 /** After Play said [target] is already owned: what the silent restore found. [now] when it didn't answer in time. */
 internal fun alreadyOwnedResult(target: ProProduct, report: LookupReport?, now: () -> EntitlementView): LaunchResult {

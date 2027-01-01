@@ -16,16 +16,22 @@ import eu.darken.entitlement.core.InertEntitlements
 import eu.darken.entitlement.core.LookupReport
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import java.util.concurrent.Executors
+import kotlin.coroutines.CoroutineContext
 import kotlin.coroutines.EmptyCoroutineContext
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertTrue
 
@@ -61,7 +67,11 @@ class PurchaseFlowTest {
         val scheduler: FakeScheduler,
     )
 
-    private fun TestScope.setup(connect: Boolean = true, configure: FakePort.() -> Unit = {}): Setup {
+    private fun TestScope.setup(
+        connect: Boolean = true,
+        main: CoroutineContext = EmptyCoroutineContext,
+        configure: FakePort.() -> Unit = {},
+    ): Setup {
         val edge = FakePort(backgroundScope)
         edge.catalogue = listOf(subDetails(baseOffer, trialOffer), iapDetails)
         edge.configure()
@@ -69,7 +79,7 @@ class PurchaseFlowTest {
         val scheduler = FakeScheduler(edge.events)
         val stack = playStack(
             backgroundScope, config, edge, FakeStorage(), { now + testScheduler.currentTime }, hooks,
-            EmptyCoroutineContext, scheduler,
+            EmptyCoroutineContext, scheduler, main = main,
         )
         stack.start()
         runCurrent()
@@ -148,9 +158,36 @@ class PurchaseFlowTest {
         assertEquals(listOf(iap), partial.unavailable)
         assertEquals(BillingFailure.Network, partial.failure)
 
-        s.edge.detailsAnswers[SUBSCRIPTION] = { BU to DetailsAnswer(emptyList()) }
+        // Unavailable is the failure that says most, whichever product type reported it.
+        s.edge.detailsAnswers[SUBSCRIPTION] = { NET to DetailsAnswer(emptyList()) }
+        s.edge.detailsAnswers[ONE_TIME] = { BU to DetailsAnswer(emptyList()) }
         assertEquals(OffersResult.Failed(BillingFailure.Unavailable), s.billing.offers())
         assertTrue(s.hooks.bugs.isEmpty())
+    }
+
+    @Test
+    fun `a device that can't do something is no app defect`() = runTest {
+        val s = setup { detailsAnswers[ONE_TIME] = { PlayResult(Codes.FEATURE_NOT_SUPPORTED) to DetailsAnswer(emptyList()) } }
+        assertEquals(BillingFailure.DeveloperError(Codes.FEATURE_NOT_SUPPORTED, ""), (s.billing.offers() as OffersResult.Loaded).failure)
+        s.edge.launchAnswer = { PlayResult(Codes.FEATURE_NOT_SUPPORTED) }
+        s.billing.launch(activity, sub, base)
+        assertTrue(s.hooks.bugs.isEmpty())
+    }
+
+    @Test
+    fun `a killing answer reaches the owner even after the caller gave up`() = runTest {
+        val s = setup {
+            detailsAnswers[SUBSCRIPTION] = {
+                delay(2_000L)
+                DISCONNECTED to DetailsAnswer(emptyList())
+            }
+        }
+        assertEquals(BillingFailure.Timeout, (s.billing.offers(timeoutMs = 1_000L) as OffersResult.Loaded).failure)
+        assertTrue(s.stack.store.providerState.connUp)
+        advanceTimeBy(1_500L)
+        runCurrent()
+        assertFalse(s.stack.store.providerState.connUp)
+        assertTrue(s.edge.clients.first().ended)
     }
 
     @Test
@@ -216,6 +253,11 @@ class PurchaseFlowTest {
         assertEquals(PurchaseCheck.RenewingSubscription, purchaseCheck(iap, report(legacyRenews)))
         assertEquals(PurchaseCheck.Clear, purchaseCheck(sub, report(legacyRenews)))
         assertEquals(PurchaseCheck.Clear, purchaseCheck(iap, report(view())))
+        // Owning a known product says more than its renewal; a pending payment says more than both.
+        val renewingOwner = view(owned = listOf(ownedSub(true)))
+        assertEquals(PurchaseCheck.AlreadyPro(renewingOwner), purchaseCheck(iap, report(renewingOwner)))
+        val legacyAndWaiting = view(owned = listOf(renewingLegacy), pending = listOf(PendingPayment(listOf(IAP_ID), iap)))
+        assertEquals(PurchaseCheck.PaymentPending, purchaseCheck(iap, report(legacyAndWaiting)))
     }
 
     @Test
@@ -301,7 +343,10 @@ class PurchaseFlowTest {
             s.billing.launch(activity, ProProduct("unknown", ONE_TIME), null),
         )
         failures.forEach { assertIs<BillingFailure.DeveloperError>((it as LaunchResult.Failed).cause) }
-        assertIs<BillingFailure.DeveloperError>((s.billing.purchaseStatus(ProProduct("unknown", ONE_TIME)) as PurchaseCheck.CouldNotVerify).cause)
+        repeat(2) {
+            assertIs<BillingFailure.DeveloperError>((s.billing.purchaseStatus(ProProduct("other", ONE_TIME)) as PurchaseCheck.CouldNotVerify).cause)
+        }
+        // Once per defect, however often a screen asks.
         assertEquals(5, s.hooks.bugs.size)
         assertEquals(queries, s.edge.client.queries)
         assertEquals(BusyState.Idle, s.billing.busy.value)
@@ -321,6 +366,7 @@ class PurchaseFlowTest {
     @Test
     fun `already owned at launch restores silently, and Play's echo of it adds nothing`() = runTest {
         val s = setup()
+        val queries = s.edge.client.queries
         s.edge.launchAnswer = {
             // Bought on another device since the check.
             s.edge.answers[ONE_TIME] = { PlayResult.OK to listOf(owned(IAP_ID)) }
@@ -337,9 +383,8 @@ class PurchaseFlowTest {
         runCurrent()
         assertEquals(listOf(BusyState.Idle, BusyState.Launching(iap), BusyState.Restoring(iap), BusyState.Idle), busy)
         assertEquals(emptyList<PurchaseOutcome>(), outcomes)
-        val queries = s.edge.client.queries
-        runCurrent()
-        assertEquals(queries, s.edge.client.queries) // no second, internal lookup for the echo
+        // The check's lookup and the restore's, none for the echo.
+        assertEquals(queries + 4, s.edge.client.queries)
     }
 
     @Test
@@ -393,6 +438,99 @@ class PurchaseFlowTest {
         val s = setup()
         s.scheduler.fail = IllegalStateException("WorkManager not initialized")
         assertIs<LaunchResult.SheetShown>(s.billing.launch(activity, sub, base))
+        // The enqueue's own cancellation too: only the launch's cancellation ends the launch.
+        s.scheduler.fail = kotlinx.coroutines.CancellationException("operation cancelled")
+        assertIs<LaunchResult.SheetShown>(s.billing.launch(activity, sub, base))
+    }
+
+    @Test
+    fun `a purchase that arrives after the check blocks the sheet`() = runTest {
+        val s = setup()
+        s.edge.detailsAnswers[ONE_TIME] = { ids ->
+            s.edge.purchase(owned(SUB_ID, autoRenewing = true))
+            delay(1L)
+            PlayResult.OK to DetailsAnswer(s.edge.catalogue.filter { it.productId in ids })
+        }
+        val result = s.billing.launch(activity, iap, null)
+        assertIs<PurchaseCheck.AlreadyPro>((result as LaunchResult.Blocked).check)
+        assertTrue(s.edge.launched.isEmpty())
+    }
+
+    @Test
+    fun `a reconnect whose lookup hasn't answered leaves nothing to sell on`() = runTest {
+        val s = setup()
+        s.edge.detailsAnswers[ONE_TIME] = { ids ->
+            s.edge.answers[ONE_TIME] = null // the next connection's lookup stays open
+            s.edge.disconnect()
+            PlayResult.OK to DetailsAnswer(s.edge.catalogue.filter { it.productId in ids })
+        }
+        val result = async { s.billing.launch(activity, iap, null) }
+        runCurrent()
+        s.edge.up() // the reconnect Demand started; its lookup starts and stays unanswered
+        runCurrent()
+        assertEquals(LaunchResult.Blocked(PurchaseCheck.CouldNotVerify(BillingFailure.ServiceUnavailable)), result.await())
+        assertTrue(s.edge.launched.isEmpty())
+    }
+
+    @Test
+    fun `launchBillingFlow runs on the main context`() = runTest {
+        val executor = Executors.newSingleThreadExecutor { Thread(it, "fake-main") }
+        try {
+            val s = setup(main = executor.asCoroutineDispatcher())
+            var thread: String? = null
+            s.edge.onLaunch = { thread = Thread.currentThread().name }
+            assertIs<LaunchResult.SheetShown>(s.billing.launch(activity, sub, base))
+            assertTrue(thread!!.startsWith("fake-main"), "ran on $thread")
+        } finally {
+            executor.shutdown()
+        }
+    }
+
+    @Test
+    fun `a check that doesn't answer in time blocks the launch and frees the slot`() = runTest {
+        val s = setup()
+        s.edge.answers[ONE_TIME] = null
+        val started = testScheduler.currentTime
+        assertEquals(LaunchResult.Blocked(PurchaseCheck.CouldNotVerify(BillingFailure.Timeout)), s.billing.launch(activity, iap, null))
+        assertEquals(PlayTimings().launchCheckMs, testScheduler.currentTime - started)
+        assertEquals(BusyState.Idle, s.billing.busy.value)
+        assertEquals(0, s.scheduler.launches)
+    }
+
+    @Test
+    fun `a screen closed before the sheet could open is cancelled, not a defect`() = runTest {
+        val s = setup()
+        s.edge.hostUsable = false
+        assertEquals(LaunchResult.Cancelled, s.billing.launch(activity, sub, base))
+        assertTrue(s.edge.launched.isEmpty())
+        assertTrue(s.hooks.bugs.isEmpty())
+    }
+
+    @Test
+    fun `a killing launch answer drops the connection it ran on`() = runTest {
+        val s = setup()
+        s.edge.launchAnswer = { DISCONNECTED }
+        assertEquals(LaunchResult.Failed(BillingFailure.ServiceUnavailable), s.billing.launch(activity, sub, base))
+        runCurrent()
+        assertFalse(s.stack.store.providerState.connUp)
+        assertTrue(s.edge.client.ended)
+    }
+
+    @Test
+    fun `launch sells only what offers would list`() = runTest {
+        val s = setup { catalogue = listOf(subDetails(baseOffer.copy(phases = emptyList())), iapDetails.copy(oneTimePrice = null)) }
+        assertEquals(LaunchResult.Failed(BillingFailure.OfferUnavailable(sub, base)), s.billing.launch(activity, sub, base))
+        assertEquals(LaunchResult.Failed(BillingFailure.OfferUnavailable(iap, null)), s.billing.launch(activity, iap, null))
+        assertTrue(s.edge.launched.isEmpty())
+    }
+
+    @Test
+    fun `outcomes wait for the collector, the oldest dropped past 16`() = runTest {
+        val s = setup()
+        repeat(17) { s.edge.purchasesUpdated(PlayResult(Codes.ERROR, "m$it")) }
+        runCurrent()
+        val first = s.billing.purchaseOutcomes.first()
+        assertEquals(PurchaseOutcome(null, PurchaseOutcome.Kind.Failed(BillingFailure.Internal(Codes.ERROR, "m1"))), first)
     }
 
     // ---- outcomes ----
@@ -436,9 +574,21 @@ class PurchaseFlowTest {
         feed(PlayInput.PurchasesUpdated(NET, emptyList()))
         val shown = SheetLaunch(2L, sub, base)
         feed(PlayInput.LaunchReturned(shown, PlayResult.OK, state.seq, state.connId))
+        // Another launch fails while the first sheet is open: the sheet's ending keeps its launch, the echo is still dropped.
+        feed(PlayInput.LaunchReturned(SheetLaunch(3L, iap, null), PlayResult(Codes.ERROR), state.seq, state.connId))
         feed(PlayInput.PurchasesUpdated(PlayResult(Codes.USER_CANCELED), emptyList()))
+        feed(PlayInput.PurchasesUpdated(PlayResult(Codes.ERROR), emptyList()))
+        // A failed launch whose echo never came, then a shown sheet ending with the same code: the ending is reported.
+        feed(PlayInput.LaunchReturned(SheetLaunch(4L, iap, null), PlayResult(Codes.ITEM_ALREADY_OWNED), state.seq, state.connId))
+        val next = SheetLaunch(5L, iap, null)
+        feed(PlayInput.LaunchReturned(next, PlayResult.OK, state.seq, state.connId))
+        feed(PlayInput.PurchasesUpdated(PlayResult(Codes.ITEM_ALREADY_OWNED), emptyList()))
         assertEquals(
-            listOf(PlayEffect.PurchaseFlowResult(NET, null), PlayEffect.PurchaseFlowResult(PlayResult(Codes.USER_CANCELED), shown)),
+            listOf(
+                PlayEffect.PurchaseFlowResult(NET, null),
+                PlayEffect.PurchaseFlowResult(PlayResult(Codes.USER_CANCELED), shown),
+                PlayEffect.PurchaseFlowResult(PlayResult(Codes.ITEM_ALREADY_OWNED), next),
+            ),
             all<PlayEffect.PurchaseFlowResult>(),
         )
     }

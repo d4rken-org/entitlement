@@ -27,7 +27,7 @@ internal class PlayStack(
     private val clock: () -> Long,
     hooks: EntitlementHooks,
     private val scheduler: AckScheduler,
-    /** Where launchBillingFlow runs: the main thread in production. */
+    /** The main thread, in production. */
     main: CoroutineContext,
     timings: PlayTimings = PlayTimings(),
     hydrationRetriesMs: List<Long> = listOf(5_000L, 30_000L, 120_000L),

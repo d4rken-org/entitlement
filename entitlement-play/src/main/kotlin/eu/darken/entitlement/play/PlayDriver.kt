@@ -31,7 +31,7 @@ internal data class PlayTimings(
     val ackRetryBaseMs: Long = 3_000L,
     /** The purchase check inside a launch. */
     val launchCheckMs: Long = 10_000L,
-    /** Product details and opening the sheet, the wait for a connection included. A cold Play can take 8 s for details. */
+    /** Product details for a launch, the wait for a connection included. */
     val launchMs: Long = 30_000L,
     /** The silent restore after Play said "already owned". */
     val ownedRestoreMs: Long = 15_000L,
@@ -111,7 +111,7 @@ internal class Diagnostics(private val hooks: EntitlementHooks) {
 }
 
 /**
- * Play's effects. Every BillingClient call reports back through the inbox exactly once: its own callback, its
+ * Play's effects. Every BillingClient call made here reports back through the inbox exactly once: its own callback, its
  * timeout, or the exception it threw, whichever comes first. Callbacks post synchronously from Play's thread, so
  * the owner sees a query result and a disconnect in the order Play delivered them (EdgeTest).
  */

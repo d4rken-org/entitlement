@@ -70,7 +70,7 @@ internal fun PlayResult.toFailure() = ProviderFailure(outcome, code, debugMessag
 
 internal fun Purchase.toHolding() = Holding(token, productIds, autoRenewing, purchaseTime, acknowledged)
 
-/** One product's details from Play, reduced to what offers and launches need. The edge maps ProductDetails into this. */
+/** One product's details from Play, reduced to what offers and launches need. */
 internal data class Details(
     val productId: String,
     /** Null for a product type this library doesn't sell. */
@@ -81,14 +81,19 @@ internal data class Details(
     val offers: List<OfferDetails>,
     /** BillingClient's ProductDetails, handed back to launchBillingFlow. */
     val handle: Any,
-)
+) {
+    /** Without the raw details and offer tokens, like [Purchase]. */
+    override fun toString() = "Details(productId=$productId, type=$type, oneTimePrice=$oneTimePrice, offers=$offers)"
+}
 
 internal data class OfferDetails(
     val basePlanId: String,
     val offerId: String?,
     val offerToken: String,
     val phases: List<PricingPhase>,
-)
+) {
+    override fun toString() = "OfferDetails(basePlanId=$basePlanId, offerId=$offerId, phases=$phases)"
+}
 
 internal data class PricingPhase(val formattedPrice: String, val billingPeriod: String, val priceMicros: Long)
 

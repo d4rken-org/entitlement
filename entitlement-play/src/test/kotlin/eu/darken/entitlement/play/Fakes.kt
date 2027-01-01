@@ -7,6 +7,7 @@ import eu.darken.entitlement.ProductType
 import eu.darken.entitlement.ProductType.ONE_TIME
 import eu.darken.entitlement.ProductType.SUBSCRIPTION
 import eu.darken.entitlement.core.EntitlementStore
+import eu.darken.entitlement.core.Outcome
 import eu.darken.entitlement.core.RecordStorage
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.awaitCancellation
@@ -40,6 +41,10 @@ internal class FakePort(private val scope: CoroutineScope) : BillingClientPort {
     val detailQueries = mutableListOf<Pair<ProductType, List<String>>>()
 
     var launchAnswer: () -> PlayResult = { PlayResult.OK }
+    var hostUsable = true
+
+    /** Runs inside launchBillingFlow, before it answers: what the main thread sees at the call. */
+    var onLaunch: () -> Unit = {}
     var launchThrows: Exception? = null
 
     /** Every launchBillingFlow call: the product and offer token. */
@@ -121,11 +126,14 @@ internal class FakePort(private val scope: CoroutineScope) : BillingClientPort {
         override fun launchBillingFlow(activity: Activity, details: Details, offerToken: String?): PlayResult {
             launched += details.productId to offerToken
             events += "launch"
+            onLaunch()
             launchThrows?.let { throw it }
             val result = launchAnswer()
-            if (result.outcome != eu.darken.entitlement.core.Outcome.OK) scope.launch { listener(result, emptyList()) }
+            if (result.outcome != Outcome.OK) scope.launch { listener(result, emptyList()) }
             return result
         }
+
+        override fun canHost(activity: Activity) = hostUsable
 
         /** Fires a pending query callback, synchronously, as Play's thread would. */
         fun answer(type: ProductType, vararg purchases: Purchase, result: PlayResult = PlayResult.OK) {
@@ -203,7 +211,8 @@ internal fun playStack(
     dispatcher: CoroutineContext,
     scheduler: AckScheduler = FakeScheduler(),
     timings: PlayTimings = PlayTimings(),
-) = PlayStack(scope, config, port, storage, clock, hooks, scheduler, main = dispatcher, timings = timings, dispatcher = dispatcher)
+    main: CoroutineContext = dispatcher,
+) = PlayStack(scope, config, port, storage, clock, hooks, scheduler, main = main, timings = timings, dispatcher = dispatcher)
 
 /** The store alone, for tests that don't look at acknowledgements. */
 internal fun playStore(

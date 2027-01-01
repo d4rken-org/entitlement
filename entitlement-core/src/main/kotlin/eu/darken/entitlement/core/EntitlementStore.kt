@@ -78,7 +78,7 @@ class EntitlementStore<S>(
     @Volatile
     private var state = engine.initial()
 
-    /** The provider's state as of the latest step, for a provider's calls outside the owner (Play: a call's start seq). */
+    /** The provider's state as of the latest step, readable outside the owner. */
     val providerState: S get() = state.provider
     private val _view = MutableStateFlow(engine.derive(state, clock()))
 
@@ -193,6 +193,17 @@ class EntitlementStore<S>(
      * failing derivation (a bug) returns the last publication.
      */
     override fun snapshot(): EntitlementView = derivedNow() ?: _view.value
+
+    /** The provider's state and the view derived from it, both from one step; null when deriving failed (a bug). */
+    fun providerView(): Pair<S, EntitlementView>? {
+        val s = state
+        return try {
+            s.provider to engine.derive(s, clock())
+        } catch (e: Exception) {
+            reportDeriveFailure(e)
+            null
+        }
+    }
 
     /** The answer as of now, or null when deriving it failed (a bug): display falls back, decisions don't. */
     private fun derivedNow(): EntitlementView? {
