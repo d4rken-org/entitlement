@@ -1,6 +1,9 @@
 package eu.darken.entitlement
 
-/** The app's infrastructure, nothing else. Calls come from the library's own threads; a throwing hook is contained. */
+/**
+ * The app's infrastructure, nothing else. Calls can come from any thread, the caller's included, so keep hooks
+ * non-blocking; a throwing hook is contained.
+ */
 interface EntitlementHooks {
     fun log(priority: LogPriority, tag: String, message: () -> String)
 
