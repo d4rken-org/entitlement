@@ -5,6 +5,7 @@ import eu.darken.entitlement.EntitlementHooks
 import eu.darken.entitlement.ProDisplay
 import eu.darken.entitlement.ProGate
 import eu.darken.entitlement.Source
+import eu.darken.entitlement.core.ForegroundSource
 import eu.darken.entitlement.core.Engine
 import eu.darken.entitlement.core.EntitlementStore
 import eu.darken.entitlement.core.InMemoryStorage
@@ -30,7 +31,10 @@ interface FossEntitlements : ProDisplay, ProGate {
             config: EntitlementConfig,
             hooks: EntitlementHooks,
             recordStore: FossRecordStore,
-        ): FossEntitlements = create(scope, config, hooks, recordStore, System::currentTimeMillis, Dispatchers.Default)
+            /** Re-reads the record whenever the app comes to the foreground. */
+            foreground: ForegroundSource = ForegroundSource.NONE,
+        ): FossEntitlements =
+            create(scope, config, hooks, recordStore, System::currentTimeMillis, Dispatchers.Default, foreground)
 
         internal fun create(
             scope: CoroutineScope,
@@ -39,9 +43,11 @@ interface FossEntitlements : ProDisplay, ProGate {
             recordStore: FossRecordStore,
             clock: () -> Long,
             dispatcher: CoroutineContext,
+            foreground: ForegroundSource = ForegroundSource.NONE,
         ): FossEntitlements {
             val store = fossStore(scope, config, hooks, recordStore, clock, dispatcher)
             store.start()
+            foreground.register(store::revalidate)
             return FossEntitlementsImpl(store)
         }
     }

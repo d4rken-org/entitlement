@@ -24,8 +24,8 @@ import kotlinx.coroutines.flow.first
 import java.io.File
 import java.io.IOException
 
-/** Where the Play history lives. */
-internal data class StorageOptions(
+/** Where the Play history lives. The defaults are today's file. */
+data class StorageOptions(
     /** The Preferences DataStore file, `<name>.preferences_pb` in the app's `datastore` directory. */
     val name: String = "settings_gplay",
     /** Moves every key of the SharedPreferences file of the same name into the DataStore on first read. */

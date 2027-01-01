@@ -4,7 +4,17 @@ import androidx.work.Data
 import androidx.work.ListenableWorker
 import kotlinx.coroutines.withTimeoutOrNull
 
-internal enum class AckSweepResult { COMPLETE, RETRY, PERMANENT_FAILURE }
+/** How an acknowledgement sweep ended, for the app's worker. */
+enum class AckSweepResult {
+    /** Every unacknowledged purchase of a fresh lookup was acknowledged. */
+    COMPLETE,
+
+    /** Something is still open: Play didn't answer, or an acknowledgement is running or failed temporarily. */
+    RETRY,
+
+    /** An acknowledgement failed for good; retrying can't help. */
+    PERMANENT_FAILURE,
+}
 
 /** What the app's ack worker does with one run. */
 internal object AckWork {
