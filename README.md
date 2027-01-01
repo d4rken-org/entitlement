@@ -105,12 +105,13 @@ result), `restore()`, `purchaseOutcomes` for how a sheet ended without a purchas
 while a launch runs, or while the library silently restores a product Play called already owned after the sheet
 opened. Errors arrive as `BillingFailure`; the app maps them to its own messages.
 
-A `RestoreResult.Inconclusive` with `partial = true` means some product types answered without a Pro purchase and
-another failed with `cause`: a half answer, not a failure the user can fix. With `partial = false` nothing answered.
+A `RestoreResult.Inconclusive` with `partial = true` means the lookup replied and some product type answered without a
+Pro purchase while another failed with `cause`. It's `false` when nothing answered, or when the call's own deadline ran
+out first (`cause` is `Timeout`).
 
-Every `PurchaseOutcome` carries the `launchId` of the latest sheet that opened, also for a callback Play sends after
-that sheet ended. It's null only if no sheet opened in this process, so an app can drop outcomes whose id isn't the
-launch it's waiting for.
+A `PurchaseOutcome`'s `launchId` is the open sheet's launch, or the latest sheet that opened in this process when the
+library processed the callback. It's null if no sheet had opened yet. Apps can filter outcomes by the launch they're
+waiting for, but Play's callbacks don't identify a launch, so a matching id isn't proof of origin.
 
 ## FOSS flavor
 

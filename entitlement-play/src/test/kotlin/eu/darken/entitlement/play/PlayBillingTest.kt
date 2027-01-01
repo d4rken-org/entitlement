@@ -140,8 +140,21 @@ class PlayBillingTest {
         val result = billing.restore(timeoutMs = 1_000L)
         assertIs<RestoreResult.Inconclusive>(result)
         assertEquals(BillingFailure.Timeout, result.cause)
-        assertFalse(result.partial)
+        assertFalse(result.partial) // the call's own deadline came first: no reply to tell
         assertEquals(billing.snapshot(), result.view)
+    }
+
+    @Test
+    fun `a query timing out within the restore's deadline leaves a partial answer`() = runTest {
+        val edge = FakePort(backgroundScope)
+        val billing = billing(edge)
+        edge.up()
+        runCurrent()
+        edge.answers[SUBSCRIPTION] = null // never answers; the driver's per-type timeout fails it
+        val result = billing.restore(timeoutMs = PlayTimings().queryMs + 5_000L)
+        assertIs<RestoreResult.Inconclusive>(result)
+        assertEquals(BillingFailure.Timeout, result.cause)
+        assertTrue(result.partial)
     }
 
     @Test

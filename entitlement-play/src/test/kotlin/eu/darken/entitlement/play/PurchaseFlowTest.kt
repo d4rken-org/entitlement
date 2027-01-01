@@ -750,6 +750,33 @@ class PurchaseFlowTest {
     }
 
     @Test
+    fun `a launch reaching its sheet while a silent restore runs opens nothing`() = runTest {
+        val s = setup()
+        assertIs<LaunchResult.SheetShown>(s.billing.launch(activity, iap, null))
+        s.edge.purchasesUpdated(PlayResult(Codes.USER_CANCELED)) // the first sheet ends
+        runCurrent()
+        val details = CompletableDeferred<Unit>()
+        s.edge.detailsAnswers[SUBSCRIPTION] = { ids ->
+            details.await()
+            PlayResult.OK to DetailsAnswer(s.edge.catalogue.filter { it.productId in ids })
+        }
+        val second = async { s.billing.launch(activity, sub, base) }
+        runCurrent() // its check passed; it waits for the details
+        s.edge.answers[ONE_TIME] = null // the silent lookup's one-time query waits
+        s.edge.purchasesUpdated(PlayResult(Codes.ITEM_ALREADY_OWNED)) // late, for the first sheet
+        runCurrent()
+        assertEquals(BusyState.Launching(sub), s.billing.busy.value)
+        details.complete(Unit)
+        runCurrent()
+        assertEquals(LaunchResult.AlreadyBusy, second.await())
+        assertEquals(listOf<Pair<String, String?>>(IAP_ID to null), s.edge.launched)
+        assertEquals(BusyState.Restoring(iap), s.billing.busy.value)
+        s.edge.client.answer(ONE_TIME)
+        runCurrent()
+        assertEquals(BusyState.Idle, s.billing.busy.value)
+    }
+
+    @Test
     fun `busy shows a running launch first, then the silent restore, and refuses a launch while either runs`() {
         val tracker = BusyTracker()
         assertTrue(tracker.tryLaunch(sub))
@@ -762,6 +789,12 @@ class PurchaseFlowTest {
         tracker.reconciling(null)
         assertEquals(BusyState.Idle, tracker.state.value)
         assertTrue(tracker.tryLaunch(iap))
+        // The launch's own restore wins too, and the silent one shows once the launch ended.
+        tracker.launchRestoring(iap)
+        tracker.reconciling(sub)
+        assertEquals(BusyState.Restoring(iap), tracker.state.value)
+        tracker.launchEnded()
+        assertEquals(BusyState.Restoring(sub), tracker.state.value)
     }
 
     @Test
@@ -773,7 +806,7 @@ class PurchaseFlowTest {
 
         // Queued behind a Restore's lookup, which started before the callback: the next lookup answers it.
         refresh(7L)
-        feed(alreadyOwned)
+        assertEquals(PlayEffect.Reconciling(iap), feed(alreadyOwned).first()) // before the outcome goes out
         assertEquals(iap, state.reconciling)
         answer(ONE_TIME)
         answer(SUBSCRIPTION)
@@ -784,7 +817,9 @@ class PurchaseFlowTest {
 
         // Waiting for a connection: the failed attempt answers it. The sheet had ended; its launch still names the product.
         lose(NET)
-        feed(alreadyOwned)
+        val reconnecting = feed(alreadyOwned)
+        assertEquals(PlayEffect.Reconciling(iap), reconnecting.first())
+        assertTrue(reconnecting.any { it is PlayEffect.Connect })
         assertEquals(iap, state.reconciling)
         lose(NET)
         assertEquals(null, state.reconciling)

@@ -146,9 +146,11 @@ sealed interface RestoreResult {
     data class PaymentPending(override val view: EntitlementView) : RestoreResult
 
     /**
-     * No complete answer: partial, failed or timed out. Grace may still apply; [view] says so. [partial]: at least one
-     * product type answered, without a Pro purchase, and [cause] is why another didn't. One-time products answering
-     * while the subscriptions query times out gives `partial = true`; Play being unreachable gives `false`.
+     * No complete answer: partial, failed or timed out. Grace may still apply; [view] says so. [partial]: the lookup
+     * replied and at least one product type answered, without a Pro purchase; [cause] is why another didn't. One-time
+     * products answering while the subscriptions query fails with a network error gives `partial = true`. Play being
+     * unreachable, or this call's own deadline ending before the lookup replied ([BillingFailure.Timeout]), gives
+     * `false`.
      */
     data class Inconclusive(
         override val view: EntitlementView,
