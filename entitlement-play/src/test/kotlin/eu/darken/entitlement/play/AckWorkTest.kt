@@ -2,6 +2,7 @@ package eu.darken.entitlement.play
 
 import androidx.work.Data
 import androidx.work.ListenableWorker
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
@@ -9,6 +10,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 
 /** One run of the app's ack worker. Input keys and modes are literals here: WorkManager persists them. */
+@OptIn(ExperimentalCoroutinesApi::class)
 class AckWorkTest {
     private val now = 1_000_000L
 
@@ -42,6 +44,9 @@ class AckWorkTest {
         assertEquals("Retry", AckWork.run(deadline(Long.MAX_VALUE), 0, { now }) { awaitCancellation() }.kind)
         assertEquals("Retry", AckWork.run(periodic, 0, { now }) { awaitCancellation() }.kind)
         assertEquals("Failure", AckWork.run(periodic, 2, { now }) { awaitCancellation() }.kind)
+        // Its deadline passed while it ran: nothing left to retry for.
+        val soon = deadline(now + testScheduler.currentTime + 1_000L)
+        assertEquals("Failure", AckWork.run(soon, 0, { now + testScheduler.currentTime }) { awaitCancellation() }.kind)
     }
 
     @Test

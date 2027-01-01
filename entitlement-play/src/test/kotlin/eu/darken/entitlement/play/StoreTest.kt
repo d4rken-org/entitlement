@@ -4,6 +4,7 @@ import eu.darken.entitlement.*
 import eu.darken.entitlement.core.*
 import eu.darken.entitlement.ProductType.ONE_TIME
 import eu.darken.entitlement.ProductType.SUBSCRIPTION
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
@@ -16,12 +17,14 @@ import kotlin.coroutines.EmptyCoroutineContext
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class FakeStorage(var record: Record = Record()) : RecordStorage {
     var failWrites = false
     var failedReads = 0
     var wedgeWrites = false
+    var writeThrows: Exception? = null
     val written = mutableListOf<Record>()
 
     override suspend fun read(): Record {
@@ -35,6 +38,7 @@ class FakeStorage(var record: Record = Record()) : RecordStorage {
     override suspend fun write(record: Record) {
         if (wedgeWrites) CompletableDeferred<Unit>().await()
         if (failWrites) throw java.io.IOException("disk full")
+        writeThrows?.let { throw it }
         written += record
         this.record = record
     }
@@ -153,6 +157,18 @@ class StoreTest {
     }
 
     @Test
+    fun `one-time purchase grace ends on its own after 30 days`() = runTest {
+        val edge = FakePort(backgroundScope)
+        val store = store(edge, FakeStorage(confirmedAt(base - 29 * DAY, IAP_ID)))
+        advanceTimeBy(DAY - 1_000L)
+        runCurrent()
+        assertTrue(store.views.value.isPro)
+        advanceTimeBy(2_000L)
+        runCurrent()
+        assertEquals(Entitlement.Free(FreeBasis.HistoryExpired), store.views.value.entitlement)
+    }
+
+    @Test
     fun `grace that ran out during deep sleep is free at the next gate read`() = runTest {
         val edge = FakePort(backgroundScope)
         val store = store(edge, FakeStorage(confirmedAt(base - 6 * DAY)))
@@ -177,6 +193,21 @@ class StoreTest {
         edge.purchase(owned(IAP_ID))
         runCurrent()
         assertIs<ProBasis.Confirmed>((store.views.value.entitlement as Entitlement.Pro).basis)
+    }
+
+    @Test
+    fun `a throwing history sink doesn't stop a confirmation or an absence from being written`() = runTest {
+        val edge = FakePort(backgroundScope)
+        edge.answers[SUBSCRIPTION] = { PlayResult.OK to listOf(owned(SUB_ID)) }
+        val storage = FakeStorage()
+        val store = store(edge, storage, onProState = { error("history store broken") })
+        edge.up()
+        runCurrent()
+        assertIs<Verdict.Confirmed>(storage.record.verdict)
+        edge.answers[SUBSCRIPTION] = { PlayResult.OK to emptyList() }
+        store.refresh()
+        runCurrent()
+        assertIs<Verdict.Absent>(storage.record.verdict)
     }
 
     @Test
@@ -221,6 +252,50 @@ class StoreTest {
     }
 
     @Test
+    fun `a write that throws a cancellation is a failed write, retried, and no bug`() = runTest {
+        val edge = FakePort(backgroundScope)
+        edge.answers[SUBSCRIPTION] = { PlayResult.OK to listOf(owned(SUB_ID)) }
+        val storage = FakeStorage()
+        storage.writeThrows = CancellationException("write gave up")
+        val hooks = TestHooks()
+        val store = playStore(
+            backgroundScope, CONFIG, edge, storage,
+            clock = { base + testScheduler.currentTime },
+            hooks = hooks,
+            dispatcher = EmptyCoroutineContext,
+        )
+        store.start()
+        runCurrent()
+        edge.up()
+        runCurrent()
+        assertTrue(storage.written.isEmpty())
+        storage.writeThrows = null
+        advanceTimeBy(1_001L)
+        runCurrent()
+        assertIs<Verdict.Confirmed>(storage.record.verdict)
+        assertTrue(hooks.bugs.isEmpty())
+    }
+
+    @Test
+    fun `display reads and a tick never write the record`() = runTest {
+        val edge = FakePort(backgroundScope)
+        edge.answers[SUBSCRIPTION] = { PlayResult.OK to listOf(owned(SUB_ID)) }
+        val storage = FakeStorage()
+        val store = store(edge, storage)
+        edge.up()
+        runCurrent()
+        val written = storage.written.toList()
+        assertEquals(1, written.size)
+        store.snapshot()
+        store.decide()
+        store.firstFrame()
+        store.views.first()
+        store.post(Input.Tick)
+        runCurrent()
+        assertEquals(written, storage.written)
+    }
+
+    @Test
     fun `history that couldn't be read at start is picked up by the retry`() = runTest {
         val edge = FakePort(backgroundScope)
         val storage = FakeStorage(confirmedAt(base - DAY))
@@ -230,6 +305,33 @@ class StoreTest {
         advanceTimeBy(6_000L)
         runCurrent()
         assertTrue(store.views.value.isPro)
+    }
+
+    @Test
+    fun `unreadable history shows no banner or grace-hint dates until the retry reads them`() = runTest {
+        val edge = FakePort(backgroundScope)
+        val storage = FakeStorage(Record(Verdict.Confirmed(base - DAY, SUB_ID), unconfirmedSince = base - 60_000L, everProAt = base - DAY))
+        storage.failedReads = 1
+        val store = store(edge, storage)
+        assertNull(store.views.value.everProAtMs)
+        assertNull(store.views.value.graceHintSinceMs)
+        advanceTimeBy(6_000L)
+        runCurrent()
+        assertEquals(base - DAY, store.views.value.everProAtMs)
+        assertEquals(base - 60_000L, store.views.value.graceHintSinceMs)
+    }
+
+    @Test
+    fun `a known purchase grants while the history can't be read`() = runTest {
+        val edge = FakePort(backgroundScope)
+        edge.answers[SUBSCRIPTION] = { PlayResult.OK to listOf(owned(SUB_ID)) }
+        val storage = FakeStorage(confirmedAt(base - DAY))
+        storage.failedReads = 99
+        val store = store(edge, storage)
+        edge.up()
+        runCurrent()
+        assertIs<ProDecision.Granted>(store.decide())
+        assertEquals(Entitlement.Pro(ProBasis.Confirmed(listOf(SUB_ID))), store.views.value.entitlement)
     }
 
     @Test
@@ -265,6 +367,22 @@ class StoreTest {
         val started = testScheduler.currentTime
         assertIs<ProDecision.Denied>(store.decide())
         assertEquals(started, testScheduler.currentTime)
+    }
+
+    @Test
+    fun `a refresh during the reconnect backoff reconnects at once and is answered by the new connection`() = runTest {
+        val edge = FakePort(backgroundScope)
+        edge.answers[SUBSCRIPTION] = { PlayResult.OK to listOf(owned(SUB_ID)) }
+        val store = store(edge, FakeStorage())
+        edge.lose(PlayResult(Codes.NETWORK_ERROR)) // a 2 s backoff starts
+        runCurrent()
+        val report = async { store.refresh() }
+        runCurrent()
+        assertEquals(2, edge.clients.size)
+        edge.up()
+        runCurrent()
+        assertEquals(listOf(SUB_ID), report.await()!!.confirmedProducts)
+        assertTrue(testScheduler.currentTime < 2_000L)
     }
 
     @Test

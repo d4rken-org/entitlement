@@ -13,6 +13,7 @@ import kotlin.coroutines.EmptyCoroutineContext
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 /** The BillingClient boundary: connections, queries, and a port that throws or never answers at each call. */
@@ -41,6 +42,51 @@ class EdgeTest {
         advanceTimeBy(2_001L)
         runCurrent()
         assertEquals(2, port.clients.size) // the 2 s backoff, then a fresh client
+    }
+
+    @Test
+    fun `a setup that never answers starts the grace-hint clock when it times out`() = runTest {
+        val port = FakePort(backgroundScope)
+        val stack = stack(port, FakeStorage(confirmedAt(base - DAY)))
+        assertNull(stack.store.views.value.graceHintSinceMs)
+        advanceTimeBy(30_001L)
+        runCurrent()
+        assertEquals(base + 30_000L, stack.store.views.value.graceHintSinceMs)
+    }
+
+    @Test
+    fun `a connection that dies after it worked waits the 2 s backoff`() = runTest {
+        val port = FakePort(backgroundScope)
+        stack(port)
+        port.up()
+        runCurrent()
+        port.disconnect()
+        runCurrent()
+        advanceTimeBy(1_999L)
+        runCurrent()
+        assertEquals(1, port.clients.size)
+        advanceTimeBy(2L)
+        runCurrent()
+        assertEquals(2, port.clients.size)
+    }
+
+    @Test
+    fun `a first lookup whose queries both hang fails the connection after 30 s`() = runTest {
+        val port = FakePort(backgroundScope)
+        port.answers[ONE_TIME] = null
+        port.answers[SUBSCRIPTION] = null
+        val stack = stack(port, FakeStorage(confirmedAt(base - DAY)))
+        port.up()
+        advanceTimeBy(30_001L)
+        runCurrent()
+        val view = stack.store.views.value
+        assertTrue(view.settled)
+        assertEquals(base + 30_000L, view.graceHintSinceMs)
+        assertTrue(port.clients[0].ended)
+        assertEquals(1, port.clients.size)
+        advanceTimeBy(2_000L)
+        runCurrent()
+        assertEquals(2, port.clients.size)
     }
 
     @Test

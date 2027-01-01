@@ -171,6 +171,69 @@ class PolicyTest {
     }
 
     @Test
+    fun `a demand during a connection attempt skips that attempt's backoff if it fails`() {
+        for (demand in listOf(PlayInput.Demand, Input.RefreshRequested(7L), Input.Foreground)) with(Harness()) {
+            hydrate()
+            val attempt = state.connId
+            feed(demand)
+            clear()
+            lose()
+            assertEquals(listOf(PlayEffect.Connect(attempt + 1)), all<PlayEffect.Connect>(), "$demand")
+            assertTrue(all<PlayEffect.ScheduleReconnect>().isEmpty(), "$demand")
+        }
+    }
+
+    @Test
+    fun `a failed attempt nobody waited for backs off, and a demand skips only one failure`(): Unit = with(Harness()) {
+        hydrate()
+        clear()
+        lose()
+        assertEquals(listOf(PlayEffect.ScheduleReconnect(state.connId, 2_000L)), all<PlayEffect.ScheduleReconnect>())
+        assertTrue(all<PlayEffect.Connect>().isEmpty())
+        feed(PlayInput.ReconnectDue(state.connId))
+        feed(PlayInput.Demand)
+        lose() // reconnects at once
+        clear()
+        lose()
+        assertEquals(listOf(PlayEffect.ScheduleReconnect(state.connId, 32_000L)), all<PlayEffect.ScheduleReconnect>())
+        assertTrue(all<PlayEffect.Connect>().isEmpty())
+    }
+
+    @Test
+    fun `a demand the attempt served doesn't cut a later loss's backoff short`(): Unit = with(Harness()) {
+        hydrate()
+        feed(PlayInput.Demand)
+        up()
+        answer(ONE_TIME)
+        answer(SUBSCRIPTION)
+        assertFalse(state.demandWhileConnecting)
+        clear()
+        lose()
+        assertEquals(listOf(PlayEffect.ScheduleReconnect(state.connId, 2_000L)), all<PlayEffect.ScheduleReconnect>())
+        assertTrue(all<PlayEffect.Connect>().isEmpty())
+    }
+
+    @Test
+    fun `the backoff starts over after a connection that worked`(): Unit = with(Harness()) {
+        hydrate()
+        lose()
+        feed(PlayInput.ReconnectDue(state.connId))
+        lose()
+        assertEquals(listOf(2_000L, 8_000L), all<PlayEffect.ScheduleReconnect>().map { it.delayMs })
+        feed(PlayInput.ReconnectDue(state.connId))
+        up()
+        answer(ONE_TIME)
+        answer(SUBSCRIPTION)
+        refresh()
+        answer(ONE_TIME)
+        answer(SUBSCRIPTION)
+        clear()
+        lose()
+        assertEquals(listOf(2_000L), all<PlayEffect.ScheduleReconnect>().map { it.delayMs })
+        assertTrue(all<PlayEffect.Connect>().isEmpty())
+    }
+
+    @Test
     fun `SERVICE_DISCONNECTED from any call tears the connection down`(): Unit = with(Harness()) {
         ready(sub = listOf(owned(SUB_ID)))
         feed(PlayInput.ActionFailed(DISCONNECTED, startSeq = state.seq, connId = state.connId))
@@ -194,9 +257,13 @@ class PolicyTest {
     }
 
     @Test
-    fun `async ITEM_ALREADY_OWNED starts a silent lookup`(): Unit = with(Harness()) {
+    fun `async ITEM_ALREADY_OWNED starts a silent lookup, other endings don't`(): Unit = with(Harness()) {
         ready()
         clear()
+        listOf(Codes.USER_CANCELED, Codes.ERROR, Codes.BILLING_UNAVAILABLE).forEach {
+            feed(PlayInput.PurchasesUpdated(PlayResult(it), emptyList()))
+        }
+        assertTrue(all<PlayEffect.StartQueries>().isEmpty())
         feed(PlayInput.PurchasesUpdated(PlayResult(Codes.ITEM_ALREADY_OWNED), emptyList()))
         assertEquals(1, all<PlayEffect.StartQueries>().size)
     }
@@ -222,6 +289,39 @@ class PolicyTest {
         answer(ONE_TIME)
         answer(SUBSCRIPTION, owned(SUB_ID))
         assertEquals(listOf(ProState.PURCHASED), proStates())
+        assertEquals(0L, record.unconfirmedSince)
+    }
+
+    @Test
+    fun `the Pro-state history skips failures without history, and a purchase seen twice is recorded once`() {
+        with(Harness()) {
+            hydrate()
+            lose()
+            feed(PlayInput.ReconnectDue(state.connId))
+            up()
+            fail(ONE_TIME, NET)
+            fail(SUBSCRIPTION, NET)
+            assertEquals(emptyList(), proStates())
+        }
+        with(Harness()) {
+            hydrate()
+            up()
+            event(owned(SUB_ID))
+            answer(ONE_TIME)
+            answer(SUBSCRIPTION)
+            assertEquals(listOf(ProState.PURCHASED), proStates())
+        }
+    }
+
+    @Test
+    fun `owned and pending purchases are listed newest first, whatever their product type`(): Unit = with(Harness()) {
+        ready(
+            iap = listOf(owned(IAP_ID, purchaseTime = 1_000L), Purchase("p-iap", listOf(IAP_ID), PurchaseState.PENDING, 1_000L)),
+            sub = listOf(owned(SUB_ID, purchaseTime = 2_000L), Purchase("p-sub", listOf(SUB_ID), PurchaseState.PENDING, 2_000L)),
+        )
+        assertEquals(listOf(listOf(SUB_ID), listOf(IAP_ID)), view.owned.map { it.productIds })
+        assertEquals(2_000L, view.upgradedAtMs)
+        assertEquals(listOf(listOf(SUB_ID), listOf(IAP_ID)), view.pending.map { it.productIds })
     }
 
     @Test
@@ -282,5 +382,8 @@ class PolicyTest {
             purchase.toHolding(),
         ).joinToString()
         assertFalse("SECRET-TOKEN" in printed, printed)
+        listOf(purchase.toString(), purchase.toHolding().toString()).forEach {
+            assertTrue(SUB_ID in it && "acknowledged=false" in it, it)
+        }
     }
 }

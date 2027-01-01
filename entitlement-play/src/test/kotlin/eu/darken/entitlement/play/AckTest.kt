@@ -5,9 +5,13 @@ import eu.darken.entitlement.core.*
 import eu.darken.entitlement.ProductType.ONE_TIME
 import eu.darken.entitlement.ProductType.SUBSCRIPTION
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.job
+import kotlinx.coroutines.plus
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
@@ -101,6 +105,63 @@ class AckTest {
         port.up()
         runCurrent()
         assertEquals(listOf(port.clients[1]), port.ackedOn)
+    }
+
+    @Test
+    fun `an acknowledgement waiting on a connection attempt that fails gets the next one without the backoff`() = runTest {
+        val port = portWith(unacked)
+        stack(port) // the first setup is still running
+        port.purchase(unacked)
+        runCurrent()
+        port.lose(NET)
+        runCurrent()
+        assertEquals(2, port.clients.size)
+        port.up()
+        runCurrent()
+        assertEquals(listOf(port.clients[1]), port.ackedOn)
+        assertEquals(0L, testScheduler.currentTime)
+    }
+
+    @Test
+    fun `a pass that ran out on timeouts is re-driven after 5 minutes`() = runTest {
+        val port = portWith(unacked)
+        port.ackAnswer = { awaitCancellation() }
+        stack(port)
+        port.up()
+        runCurrent()
+        advanceTimeBy(99_001L) // 30 s, 3 s, 30 s, 6 s, 30 s
+        runCurrent()
+        assertEquals(3, port.acked.size)
+        advanceTimeBy(299_000L)
+        runCurrent()
+        assertEquals(3, port.acked.size)
+        advanceTimeBy(1_000L)
+        runCurrent()
+        assertEquals(4, port.acked.size)
+    }
+
+    @Test
+    fun `hooks that throw don't stop the acknowledgements`() = runTest {
+        val hooks = object : EntitlementHooks {
+            override fun log(priority: LogPriority, tag: String, message: () -> String) = error("log broken")
+            override fun reportBug(error: Throwable) = error("reporter broken")
+        }
+        val port = portWith(unacked)
+        port.ackAnswer = { PlayResult(Codes.NETWORK_ERROR) }
+        val stack = playStack(backgroundScope, CONFIG, port, FakeStorage(), { base + testScheduler.currentTime }, hooks, EmptyCoroutineContext)
+        stack.start()
+        runCurrent()
+        port.up()
+        advanceTimeBy(9_001L)
+        runCurrent()
+        assertEquals(3, port.acked.size)
+        port.ackAnswer = { PlayResult(Codes.DEVELOPER_ERROR) } // reported as a bug
+        stack.store.refresh()
+        runCurrent()
+        assertEquals(4, port.acked.size)
+        stack.store.refresh()
+        runCurrent()
+        assertEquals(5, port.acked.size) // the token is still released after each
     }
 
     @Test
@@ -209,6 +270,18 @@ class AckTest {
     }
 
     @Test
+    fun `a re-drive still acknowledges a purchase only the failed type's old answer holds`(): Unit = with(Harness()) {
+        ready(sub = listOf(unacked))
+        feed(PlayInput.AckFinished(unacked.token, acknowledged = false))
+        refresh()
+        answer(ONE_TIME)
+        fail(SUBSCRIPTION, NET)
+        clear()
+        feed(PlayInput.AckRedrive)
+        assertEquals(listOf(unacked.token), all<PlayEffect.Acknowledge>().map { it.purchase.token })
+    }
+
+    @Test
     fun `a lookup's reply names what it saw unacknowledged, also when the connection dropped right after`(): Unit =
         with(Harness()) {
             ready()
@@ -221,11 +294,22 @@ class AckTest {
 
     // ---- the worker's sweep ----
 
-    /** The runner alone, on one live connection of [port], with no reducer acknowledging next to it. */
-    private fun TestScope.runner(port: FakePort, timings: PlayTimings = PlayTimings()): AckRunner {
+    /**
+     * The runner alone, on one live connection of [port] unless not [connected], with no reducer acknowledging next to
+     * it. What it posts lands in [posted].
+     */
+    private fun TestScope.runner(
+        port: FakePort,
+        timings: PlayTimings = PlayTimings(),
+        posted: MutableList<Input> = mutableListOf(),
+        connected: Boolean = true,
+        scope: CoroutineScope = backgroundScope,
+        hooks: TestHooks = TestHooks(),
+    ): AckRunner {
         val live = LiveConnection()
-        live.up(Connection(1L, port.newClient { _, _ -> }))
-        return AckRunner(backgroundScope, Inbox(), live, FakeScheduler(), Diagnostics(TestHooks()), timings)
+        if (connected) live.up(Connection(1L, port.newClient { _, _ -> }))
+        val inbox = Inbox().apply { post = { posted += it } }
+        return AckRunner(scope, inbox, live, FakeScheduler(), Diagnostics(hooks), timings)
     }
 
     private fun report(vararg purchases: Purchase, complete: Boolean = true) = LookupReport(
@@ -335,6 +419,96 @@ class AckTest {
     @Test
     fun `a sweep that fails unexpectedly says RETRY`() = runTest {
         assertEquals(AckSweepResult.RETRY, runner(FakePort(backgroundScope)).sweep { error("refresh broken") })
+    }
+
+    @Test
+    fun `failing passes share one re-drive timer at a time`() = runTest {
+        val port = FakePort(backgroundScope)
+        port.ackAnswer = { PlayResult(Codes.NETWORK_ERROR) }
+        val posted = mutableListOf<Input>()
+        val runner = runner(port, PlayTimings(ackAttempts = 1), posted)
+        runner.enqueue(unacked, 0L)
+        runner.enqueue(owned(IAP_ID, acknowledged = false), 0L)
+        runCurrent()
+        advanceTimeBy(60_000L)
+        runner.enqueue(unacked, 0L)
+        runCurrent()
+        assertEquals(3, port.acked.size)
+        advanceTimeBy(240_001L)
+        runCurrent()
+        assertEquals(1, posted.count { it == PlayInput.AckRedrive })
+        runner.enqueue(unacked, 0L) // after the re-drive fired, the next failure arms a new one
+        runCurrent()
+        advanceTimeBy(300_001L)
+        runCurrent()
+        assertEquals(2, posted.count { it == PlayInput.AckRedrive })
+    }
+
+    @Test
+    fun `a successful or permanently rejected acknowledgement arms no re-drive`() = runTest {
+        for (answer in listOf(PlayResult.OK, PlayResult(Codes.DEVELOPER_ERROR))) {
+            val port = FakePort(backgroundScope)
+            port.ackAnswer = { answer }
+            val posted = mutableListOf<Input>()
+            runner(port, posted = posted).enqueue(unacked, 0L)
+            runCurrent()
+            advanceTimeBy(310_000L)
+            runCurrent()
+            assertEquals(1, port.acked.size, "$answer")
+            assertFalse(PlayInput.AckRedrive in posted, "$answer")
+        }
+    }
+
+    @Test
+    fun `an attempt that never gets a connection asks for one, times out and is re-driven`() = runTest {
+        val port = FakePort(backgroundScope)
+        val posted = mutableListOf<Input>()
+        runner(port, PlayTimings(ackAttempts = 1), posted, connected = false).enqueue(unacked, 0L)
+        runCurrent()
+        assertEquals(listOf<Input>(PlayInput.Demand), posted)
+        advanceTimeBy(30_001L)
+        runCurrent()
+        assertEquals(listOf(PlayInput.Demand, PlayInput.AckFinished(unacked.token, acknowledged = false)), posted.toList())
+        advanceTimeBy(300_000L)
+        runCurrent()
+        assertEquals(PlayInput.AckRedrive, posted.last())
+        assertTrue(port.acked.isEmpty())
+    }
+
+    @Test
+    fun `cancelling the library's scope during an acknowledgement stops it without a re-drive`() = runTest {
+        val port = FakePort(backgroundScope)
+        port.ackAnswer = { PlayResult(Codes.NETWORK_ERROR) }
+        val posted = mutableListOf<Input>()
+        val library = Job(backgroundScope.coroutineContext.job)
+        runner(port, posted = posted, scope = backgroundScope + library).enqueue(unacked, 0L)
+        runCurrent()
+        assertEquals(1, port.acked.size) // waiting 3 s for the second attempt
+        library.cancel()
+        advanceTimeBy(10 * 60_000L)
+        runCurrent()
+        assertEquals(1, port.acked.size)
+        assertFalse(PlayInput.AckRedrive in posted)
+    }
+
+    @Test
+    fun `an acknowledgement answering after its attempt timed out changes nothing`() = runTest {
+        val port = FakePort(backgroundScope)
+        val late = CompletableDeferred<Unit>()
+        port.ackAnswer = {
+            late.await()
+            PlayResult.OK
+        }
+        val hooks = TestHooks()
+        val posted = mutableListOf<Input>()
+        runner(port, PlayTimings(ackAttempts = 1), posted, hooks = hooks).enqueue(unacked, 0L)
+        runCurrent()
+        advanceTimeBy(30_001L)
+        runCurrent()
+        late.complete(Unit)
+        runCurrent()
+        assertTrue(hooks.bugs.isEmpty())
+        assertEquals(listOf<Input>(PlayInput.AckFinished(unacked.token, acknowledged = false)), posted)
     }
 
     @Test

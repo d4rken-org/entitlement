@@ -59,6 +59,12 @@ class LegacyCodecTest {
     }
 
     @Test
+    fun `lastAbsentAt never moves back`() {
+        val keys = LegacyCodec.encode(Record(Verdict.Absent(now - DAY)), LegacyCodec.encode(Record(Verdict.Absent(now)), LegacyKeys()))
+        assertEquals(now, keys.lastAbsentAt)
+    }
+
+    @Test
     fun `an absence written after a confirmation that never reached disk keeps the purchase date`() {
         val record = Record(Verdict.Absent(now), everProAt = now - DAY) // the Confirmed write was conflated away
         val keys = LegacyCodec.encode(record, LegacyKeys())
