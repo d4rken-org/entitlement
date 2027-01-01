@@ -17,4 +17,5 @@ dependencyResolutionManagement {
 rootProject.name = "entitlement"
 
 include(":entitlement-core")
+include(":entitlement-android")
 include(":entitlement-play")

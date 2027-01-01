@@ -30,6 +30,11 @@ internal class PlayStack(
     timings: PlayTimings = PlayTimings(),
     hydrationRetriesMs: List<Long> = listOf(5_000L, 30_000L, 120_000L),
     dispatcher: CoroutineContext = Dispatchers.Default,
+    /**
+     * Runs the start-time sweep setup. The app's DI graph may build the stack inside Application.onCreate, before the
+     * app's WorkManager configuration exists; posting to the main looper waits for onCreate to return.
+     */
+    private val afterAppStart: (() -> Unit) -> Unit = { it() },
 ) {
     private val ownScope = scope + dispatcher
     private val diagnostics = Diagnostics(hooks)
@@ -59,13 +64,15 @@ internal class PlayStack(
 
     fun start() {
         store.start()
-        ownScope.launch {
-            try {
-                if (config.periodicAckSweep) scheduler.armPeriodicSweep() else scheduler.disarmPeriodicSweep()
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                diagnostics.log(LogPriority.WARN) { "setting up the periodic ack sweep failed: ${e::class.java.name}" }
+        afterAppStart {
+            ownScope.launch {
+                try {
+                    if (config.periodicAckSweep) scheduler.armPeriodicSweep() else scheduler.disarmPeriodicSweep()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    diagnostics.log(LogPriority.WARN) { "setting up the periodic ack sweep failed: ${e::class.java.name}" }
+                }
             }
         }
     }

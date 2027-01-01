@@ -4,6 +4,7 @@ import eu.darken.entitlement.ProDecision
 import eu.darken.entitlement.Source
 import eu.darken.entitlement.core.DAY
 import eu.darken.entitlement.core.FOSS_CONFIG
+import eu.darken.entitlement.core.ForegroundSource
 import eu.darken.entitlement.core.Input
 import eu.darken.entitlement.core.TestHooks
 import eu.darken.entitlement.core.records
@@ -157,5 +158,25 @@ class FossEntitlementsTest {
         val entitlements = entitlements(records(read = { FossRecord.Absent }, create = { FossRecord.Absent }))
         assertEquals(FossUnlockResult.NotConfirmed, entitlements.persistUpgrade())
         assertFalse(entitlements.allows())
+    }
+
+    @Test
+    fun `coming to the foreground re-reads the record`() = runTest {
+        var reads = 0
+        var stored: FossRecord = FossRecord.Absent
+        var onForeground: (() -> Unit)? = null
+        val entitlements = FossEntitlements.create(
+            backgroundScope, FOSS_CONFIG, TestHooks(), records(read = { reads++; stored }), { now }, EmptyCoroutineContext,
+            foreground = ForegroundSource { onForeground = it },
+        )
+        runCurrent()
+        assertIs<ProDecision.Denied>(entitlements.decide())
+        val before = reads
+
+        stored = FossRecord.Present(5L) // unlocked outside this process's view, e.g. restored from a backup
+        onForeground!!.invoke()
+        runCurrent()
+        assertEquals(before + 1, reads)
+        assertIs<ProDecision.Granted>(entitlements.decide())
     }
 }

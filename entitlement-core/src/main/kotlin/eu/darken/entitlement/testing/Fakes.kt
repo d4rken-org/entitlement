@@ -8,7 +8,12 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 
 /** For the apps' unit tests: answers every [decide] with [decision]. */
-class FakeProGate(var decision: ProDecision) : ProGate {
+class FakeProGate(decision: ProDecision) : ProGate {
+    /** Set from the test, read wherever [decide] runs. */
+    @Volatile
+    var decision: ProDecision = decision
+
+
     override suspend fun decide(): ProDecision = decision
 }
 

@@ -40,8 +40,10 @@ kotlin {
 
 dependencies {
     api(project(":entitlement-core"))
+    implementation(project(":entitlement-android"))
     implementation(libs.billing)
-    implementation(libs.work.runtime.ktx)
+    // The worker shim's runAckWork takes and returns WorkManager types.
+    api(libs.work.runtime.ktx)
     implementation(libs.datastore.preferences)
 
     testImplementation(kotlin("test-junit5"))
