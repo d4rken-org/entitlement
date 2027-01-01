@@ -34,7 +34,7 @@ jobs:
             test -f "$repo/$module/ci/$module-ci-sources.jar"
           done
           unzip -o -q "$repo/entitlement-play/ci/entitlement-play-ci.aar" proguard.txt -d "$RUNNER_TEMP/aar"
-          grep -qF -- '-keepnames class * extends androidx.work.ListenableWorker' "$RUNNER_TEMP/aar/proguard.txt"
+          grep -qxF -- '-keepnames class * extends androidx.work.ListenableWorker' "$RUNNER_TEMP/aar/proguard.txt"
           grep -qxF -- '-keep class * extends androidx.room.RoomDatabase { <init>(); }' "$RUNNER_TEMP/aar/proguard.txt"
           python3 - "$repo" <<'PY'
           import sys, xml.etree.ElementTree as ET
