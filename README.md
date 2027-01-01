@@ -69,9 +69,26 @@ Its `doWork()` delegates:
 override suspend fun doWork(): Result = billing.runAckWork(inputData, runAttemptCount)
 ```
 
-An app that sets its own WorkManager configuration (e.g. for a worker factory) on WorkManager 2.8.x writes
-`override fun getWorkManagerConfiguration()`: there `Configuration.Provider` is a Java interface, and the
-`workManagerConfiguration` property form only compiles from 2.9 on.
+An app that sets its own WorkManager configuration (e.g. for a worker factory) implements `Configuration.Provider` and
+removes WorkManager's default initializer from its manifest, or the configuration doesn't take effect
+([Custom WorkManager configuration](https://developer.android.com/develop/background-work/background-tasks/persistent/configuration/custom-configuration)).
+Inside `<application>`, with `xmlns:tools="http://schemas.android.com/tools"` declared on `<manifest>`:
+
+```xml
+<provider
+    android:name="androidx.startup.InitializationProvider"
+    android:authorities="${applicationId}.androidx-startup"
+    android:exported="false"
+    tools:node="merge">
+    <meta-data
+        android:name="androidx.work.WorkManagerInitializer"
+        android:value="androidx.startup"
+        tools:node="remove" />
+</provider>
+```
+
+On WorkManager 2.8.x, use `override fun getWorkManagerConfiguration()`: `Configuration.Provider` is a Java interface
+there, and the `workManagerConfiguration` property form only compiles from 2.9 on.
 
 ### Display and decisions
 
@@ -106,6 +123,10 @@ entitlements.persistUpgrade() // Created, AlreadyUnlocked or NotConfirmed
 non-public ones WorkManager's own rules leave out. Work already enqueued refers to the worker's name in the release that
 enqueued it, so keep the ack worker's class and package name, and check the R8 mapping of the previous release if that
 one was obfuscated.
+
+`entitlement-play` also keeps the no-arg constructor of every `RoomDatabase` subclass, the app's own included: Room
+creates WorkManager's database through that constructor by reflection, and the consumer rule of room-runtime 2.5.0
+(pulled in by WorkManager 2.8.1) doesn't keep it.
 
 ## Building
 
