@@ -10,9 +10,9 @@ data class EntitlementView(
      * while the history couldn't be read: "unreadable" is not "no history", so a gate won't deny on it.
      */
     val historyKnown: Boolean,
-    /** Owned purchases in the provider's current answer, unknown products included. */
+    /** Owned purchases in the provider's current answer, unknown products included, newest first. */
     val owned: List<OwnedPurchase> = emptyList(),
-    /** Payments the provider is still processing. They grant nothing. */
+    /** Payments the provider is still processing, newest first. They grant nothing. */
     val pending: List<PendingPayment> = emptyList(),
     /** Newest known owned purchase (FOSS: the unlock record's date). */
     val upgradedAtMs: Long? = null,

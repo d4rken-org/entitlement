@@ -21,19 +21,23 @@ Published through [JitPack](https://jitpack.io). Pin a release tag.
 // settings.gradle.kts
 dependencyResolutionManagement {
     repositories {
-        maven("https://jitpack.io")
+        google()
+        mavenCentral()
+        maven("https://jitpack.io") {
+            content { includeGroup("com.github.d4rken-org.entitlement") }
+        }
     }
 }
 
 // build.gradle.kts
 dependencies {
-    gplayImplementation("com.github.d4rken-org.entitlement:entitlement-play:<tag>")
-    fossImplementation("com.github.d4rken-org.entitlement:entitlement-android:<tag>")
+    "gplayImplementation"("com.github.d4rken-org.entitlement:entitlement-play:<tag>")
+    "fossImplementation"("com.github.d4rken-org.entitlement:entitlement-android:<tag>")
 }
 ```
 
-Consumers need at least Kotlin 2.2.10, minSdk 23, coroutines 1.10, lifecycle-process 2.8.3, DataStore 1.1 and
-WorkManager 2.8.1. The Play module uses Play Billing 8.3.
+Consumers need at least Kotlin 2.2.10, minSdk 23, compileSdk 36, JVM target 17, coroutines 1.10, lifecycle-process
+2.8.3, DataStore 1.1 and WorkManager 2.8.1. The Play module uses Play Billing 8.3.
 
 ## Play flavor
 
@@ -94,8 +98,10 @@ entitlements.persistUpgrade() // Created, AlreadyUnlocked or NotConfirmed
 
 ## R8
 
-`entitlement-play` ships a consumer rule that keeps the names of all `ListenableWorker` subclasses, so the ack worker's
-name stays stable across app versions. Nothing else needs a rule.
+`entitlement-play` ships a consumer rule that keeps the names of all `ListenableWorker` subclasses, including the
+non-public ones WorkManager's own rules leave out. Work already enqueued refers to the worker's name in the release that
+enqueued it, so keep the ack worker's class and package name, and check the R8 mapping of the previous release if that
+one was obfuscated.
 
 ## Building
 

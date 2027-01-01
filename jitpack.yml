@@ -1,4 +1,4 @@
 jdk:
   - openjdk21
 install:
-  - ./gradlew --no-daemon --no-configuration-cache :entitlement-core:publishReleasePublicationToMavenLocal :entitlement-android:publishReleasePublicationToMavenLocal :entitlement-play:publishReleasePublicationToMavenLocal
+  - ./gradlew --no-daemon --no-configuration-cache :entitlement-core:publishReleasePublicationToMavenLocal :entitlement-android:publishReleasePublicationToMavenLocal :entitlement-play:publishReleasePublicationToMavenLocal -Pversion="$VERSION"

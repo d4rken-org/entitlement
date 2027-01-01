@@ -5,10 +5,8 @@ plugins {
     alias(libs.plugins.kotlin.jvm) apply false
 }
 
-// JitPack sets VERSION to the tag it builds.
-val libraryVersion = providers.gradleProperty("version")
-    .orElse(providers.environmentVariable("VERSION"))
-    .getOrElse("dev")
+// jitpack.yml passes the tag it builds.
+val libraryVersion = providers.gradleProperty("version").getOrElse("dev")
 
 allprojects {
     group = "com.github.d4rken-org.entitlement"
@@ -33,7 +31,7 @@ subprojects {
                 singleVariant("release") { withSourcesJar() }
             }
         }
-        // The release component exists only once AGP has evaluated the module.
+        // AGP 9.3 creates the release component only once it has evaluated the module.
         afterEvaluate {
             extensions.configure<PublishingExtension> {
                 publications.create<MavenPublication>("release") {

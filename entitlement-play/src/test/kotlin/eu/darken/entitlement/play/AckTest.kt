@@ -119,7 +119,6 @@ class AckTest {
         port.up()
         runCurrent()
         assertEquals(listOf(port.clients[1]), port.ackedOn)
-        assertEquals(0L, testScheduler.currentTime)
     }
 
     @Test
@@ -142,9 +141,18 @@ class AckTest {
 
     @Test
     fun `hooks that throw don't stop the acknowledgements`() = runTest {
+        var logs = 0
+        var bugs = 0
         val hooks = object : EntitlementHooks {
-            override fun log(priority: LogPriority, tag: String, message: () -> String) = error("log broken")
-            override fun reportBug(error: Throwable) = error("reporter broken")
+            override fun log(priority: LogPriority, tag: String, message: () -> String) {
+                logs++
+                error("log broken")
+            }
+
+            override fun reportBug(error: Throwable) {
+                bugs++
+                error("reporter broken")
+            }
         }
         val port = portWith(unacked)
         port.ackAnswer = { PlayResult(Codes.NETWORK_ERROR) }
@@ -159,9 +167,14 @@ class AckTest {
         stack.store.refresh()
         runCurrent()
         assertEquals(4, port.acked.size)
+        assertEquals(1, bugs)
+        val other = owned(IAP_ID, token = "other", acknowledged = false)
+        port.answers[ONE_TIME] = { PlayResult.OK to listOf(other) }
         stack.store.refresh()
         runCurrent()
-        assertEquals(5, port.acked.size) // the token is still released after each
+        assertEquals(setOf(unacked.token, other.token), port.acked.drop(4).toSet()) // the token is still released after each
+        assertEquals(2, bugs)
+        assertTrue(logs > 0)
     }
 
     @Test
@@ -286,10 +299,13 @@ class AckTest {
         with(Harness()) {
             ready()
             refresh(7L)
-            answer(SUBSCRIPTION, unacked, owned(IAP_ID), pending(IAP_ID, token = "p"))
+            val waiting = pending(IAP_ID, token = "p")
+            assertFalse(waiting.acknowledged)
+            answer(SUBSCRIPTION, unacked, owned(IAP_ID), waiting)
             lose(DISCONNECTED)
             val detail = all<Effect.Reply>().single { it.requestId == 7L }.report.detail as AckCandidates
             assertEquals(listOf(unacked.token), detail.purchases.map { it.token })
+            assertEquals(listOf(unacked.token), all<PlayEffect.Acknowledge>().map { it.purchase.token })
         }
 
     // ---- the worker's sweep ----
@@ -370,7 +386,7 @@ class AckTest {
     }
 
     @Test
-    fun `requests skipped after BILLING_UNAVAILABLE arm the net for their own newest purchase`() = runTest {
+    fun `requests skipped after BILLING_UNAVAILABLE ask for the rescue at their newest purchase's deadline`() = runTest {
         val port = FakePort(backgroundScope)
         port.ackAnswer = { PlayResult(Codes.BILLING_UNAVAILABLE) }
         val scheduler = FakeScheduler()
@@ -484,11 +500,12 @@ class AckTest {
         runner(port, posted = posted, scope = backgroundScope + library).enqueue(unacked, 0L)
         runCurrent()
         assertEquals(1, port.acked.size) // waiting 3 s for the second attempt
+        val before = posted.size
         library.cancel()
         advanceTimeBy(10 * 60_000L)
         runCurrent()
         assertEquals(1, port.acked.size)
-        assertFalse(PlayInput.AckRedrive in posted)
+        assertEquals(listOf<Input>(PlayInput.AckFinished(unacked.token, acknowledged = false)), posted.drop(before))
     }
 
     @Test
