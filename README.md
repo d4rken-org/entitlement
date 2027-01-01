@@ -119,11 +119,14 @@ entitlements.persistUpgrade() // Created, AlreadyUnlocked or NotConfirmed
 
 `eu.darken.entitlement.play.testing.AckWorkFixture` builds the acknowledgement work the library enqueues (launch
 watch, rescue, periodic sweep) through the library's own scheduler, given the app's ack worker class, its package name
-and optionally a clock. An app test can enqueue it with WorkManager's test helpers, e.g. to check that
-the previous release's worker still runs work the new one enqueued:
+and optionally a clock. It only builds the work. An app test initializes a test WorkManager with
+`WorkManagerTestInitHelper` from `androidx.work:work-testing`, enqueues the request and satisfies its delay and
+constraints with `TestDriver`. To check rollback compatibility, a test `WorkerFactory` resolves the persisted worker
+class name to the previous release's implementation, and the test verifies that it runs the work.
 
 ```kotlin
-val work = AckWorkFixture(PurchaseAckWorker::class.java, context.packageName).rescue(System.currentTimeMillis() + 60_000)
+val work = AckWorkFixture(PurchaseAckWorker::class.java, context.packageName)
+    .rescue(System.currentTimeMillis() + 24 * 60 * 60_000L)
 WorkManager.getInstance(context).enqueueUniqueWork(work.uniqueName, work.policy, work.request).result.get()
 ```
 

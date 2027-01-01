@@ -14,7 +14,8 @@ import kotlinx.coroutines.runBlocking
  * place of WorkManager, for the app's ack worker and package name (the prefix of every work name).
  *
  * ```
- * val work = AckWorkFixture(PurchaseAckWorker::class.java, "eu.darken.app").rescue(System.currentTimeMillis() + 60_000)
+ * val work = AckWorkFixture(PurchaseAckWorker::class.java, "eu.darken.app")
+ *     .rescue(System.currentTimeMillis() + 24 * 60 * 60_000L)
  * workManager.enqueueUniqueWork(work.uniqueName, work.policy, work.request).result.get()
  * ```
  */
@@ -30,7 +31,10 @@ class AckWorkFixture(
     /** What a purchase launch enqueues. */
     fun launchWatch(): OneTime = record { armLaunchWatch() }.oneTime.single()
 
-    /** What unacknowledged purchases enqueue; [expiresAtMs] must be after the clock, or nothing is enqueued. */
+    /**
+     * What unacknowledged purchases enqueue. Throws [IllegalArgumentException] if [expiresAtMs] isn't after the clock:
+     * the scheduler enqueues nothing then.
+     */
     fun rescue(expiresAtMs: Long): OneTime {
         val work = record { armRescue(expiresAtMs) }.oneTime
         require(work.isNotEmpty()) { "a rescue deadline at or before the clock enqueues nothing" }
@@ -55,7 +59,7 @@ class AckWorkFixture(
         override suspend fun cancel(name: String) = error("the fixture never cancels")
     }
 
-    // The recorder never suspends, so this doesn't block.
+    // Nothing here suspends, so runBlocking returns at once.
     private fun record(arm: suspend WorkManagerAckScheduler.() -> Unit): Recorder {
         val recorder = Recorder()
         runBlocking { WorkManagerAckScheduler(recorder, workerClass, packageName, clock).arm() }
