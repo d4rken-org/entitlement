@@ -13,6 +13,7 @@ import com.android.billingclient.api.QueryProductDetailsParams
 import com.android.billingclient.api.QueryPurchasesParams
 import com.android.billingclient.api.UnfetchedProduct
 import eu.darken.entitlement.ProductType
+import eu.darken.entitlement.core.Outcome
 import com.android.billingclient.api.Purchase as PlayPurchase
 
 /** The BillingClient boundary, as thin as BillingClient itself: callbacks, not suspension (see [PlayDriver]). */
@@ -26,11 +27,14 @@ internal interface BillingClientPort {
         fun queryPurchases(type: ProductType, onResult: (PlayResult, List<Purchase>) -> Unit)
         fun acknowledge(token: String, onResult: (PlayResult) -> Unit)
 
-        /** Details for [productIds], all of [type]: Play rejects a query that mixes product types. */
+        /** Details for [productIds], all of [type]: PBL 8.3 rejects a query that mixes product types. */
         fun queryProductDetails(type: ProductType, productIds: List<String>, onResult: (PlayResult, DetailsAnswer) -> Unit)
 
         /** Main thread only. Returns whether the sheet could open; how the purchase ends arrives as a purchase update. */
         fun launchBillingFlow(activity: Activity, details: Details, offerToken: String?): PlayResult
+
+        /** Main thread only. False for an Activity that is finishing or destroyed. */
+        fun canHost(activity: Activity): Boolean
     }
 }
 
@@ -75,16 +79,30 @@ internal class PlayBillingClientPort(private val context: Context) : BillingClie
             }
             val params = QueryProductDetailsParams.newBuilder().setProductList(products).build()
             client.queryProductDetailsAsync(params) { result, answer ->
-                val details = answer.productDetailsList.orEmpty().map { it.toDetails() }
-                val unfetched = answer.unfetchedProductList.orEmpty().map {
-                    Unfetched(
-                        productId = it.productId,
-                        type = it.productType.toProductType(),
-                        invalidIdFormat = it.statusCode == UnfetchedProduct.StatusCode.INVALID_PRODUCT_ID_FORMAT,
-                        status = it.statusCode,
-                    )
+                val playResult = result.toPlayResult()
+                // Nothing to map for a failure, and nothing that may hide its code.
+                if (playResult.outcome != Outcome.OK) {
+                    onResult(playResult, DetailsAnswer(emptyList()))
+                    return@queryProductDetailsAsync
                 }
-                onResult(result.toPlayResult(), DetailsAnswer(details, unfetched))
+                // On Play's callback thread: a mapping failure must end this call, not the app.
+                val mapped = try {
+                    DetailsAnswer(
+                        answer.productDetailsList.orEmpty().map { it.toDetails() },
+                        answer.unfetchedProductList.orEmpty().map {
+                            Unfetched(
+                                productId = it.productId,
+                                type = it.productType.toProductType(),
+                                invalidIdFormat = it.statusCode == UnfetchedProduct.StatusCode.INVALID_PRODUCT_ID_FORMAT,
+                                status = it.statusCode,
+                            )
+                        },
+                    )
+                } catch (e: Exception) {
+                    onResult(PlayDriver.threw("product details mapping", e), DetailsAnswer(emptyList()))
+                    return@queryProductDetailsAsync
+                }
+                onResult(playResult, mapped)
             }
         }
 
@@ -96,6 +114,8 @@ internal class PlayBillingClientPort(private val context: Context) : BillingClie
             val params = BillingFlowParams.newBuilder().setProductDetailsParamsList(listOf(product)).build()
             return client.launchBillingFlow(activity, params).toPlayResult()
         }
+
+        override fun canHost(activity: Activity): Boolean = !activity.isFinishing && !activity.isDestroyed
     }
 
     private companion object {

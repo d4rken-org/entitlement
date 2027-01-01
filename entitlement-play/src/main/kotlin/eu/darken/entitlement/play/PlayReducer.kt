@@ -28,10 +28,7 @@ internal sealed interface PlayInput : Input {
         override fun toString() = "AckFinished(acknowledged=$acknowledged)"
     }
 
-    /**
-     * launchBillingFlow for [launch] returned [result], posted on the main thread before it runs anything else. A non-OK
-     * [result] also counts like [ActionFailed].
-     */
+    /** launchBillingFlow for [launch] returned [result]. A non-OK [result] also counts like [ActionFailed]. */
     data class LaunchReturned(val launch: SheetLaunch, val result: PlayResult, val startSeq: Long, val connId: Long) : PlayInput
 
     /** Re-run acknowledgements that ended without success, without waiting for a fresh sighting. */
@@ -62,9 +59,6 @@ internal sealed interface TypeResult {
 
 /** One call of the purchase flow's launch. */
 internal data class SheetLaunch(val id: Long, val product: ProProduct, val offer: Offer?)
-
-/** The latest launch: its sheet is open ([failedCode] null), or launchBillingFlow returned [failedCode]. */
-internal data class LaunchMark(val launch: SheetLaunch, val failedCode: Int?)
 
 /** Carried in a lookup's reply ([ProviderReply.detail]): what an ack sweep over that commit has to acknowledge. */
 internal data class AckCandidates(val seq: Long, val purchases: List<Purchase>)
@@ -113,7 +107,10 @@ internal data class PlayState(
     val ackInFlight: Set<String> = emptySet(),
     /** Tokens Play confirmed acknowledging in this process. Only a re-drive skips them; a fresh sighting re-acks. */
     val ackedTokens: Set<String> = emptySet(),
-    val lastLaunch: LaunchMark? = null,
+    /** The latest launch whose sheet opened and hasn't ended yet. */
+    val openSheet: SheetLaunch? = null,
+    /** The code launchBillingFlow last returned as a failure, until its echo on the purchases listener arrives. */
+    val launchEcho: Int? = null,
 )
 
 /**
@@ -356,26 +353,26 @@ internal class PlayReducer(config: EntitlementConfig) : ProviderReducer<PlayStat
     // ---- purchase events and other calls ----
 
     private fun onPurchasesUpdated(s: PlayState, input: PlayInput.PurchasesUpdated, o: Out): PlayState {
-        val mark = s.lastLaunch
         if (input.result.outcome != Outcome.OK) {
-            val ended = s.copy(lastLaunch = null)
-            // PBL 8.3's launchBillingFlow also hands a failure it returns to the purchases listener. launch() already
-            // answered that one, its already-owned restore included.
-            if (mark?.failedCode == input.result.code) return ended
+            // PBL 8.3's launchBillingFlow also hands a failure it returns to the purchases listener; LaunchReturned
+            // carried it already (PurchaseFlowTest: the echo).
+            if (input.result.code == s.launchEcho) return s.copy(launchEcho = null)
             // A non-OK purchase callback reports how one payment attempt ended, not what the user owns or whether
             // billing works here: BILLING_UNAVAILABLE in it ("can't charge this payment method") leaves availability
             // alone. A BILLING_UNAVAILABLE returned by launchBillingFlow itself arrives as LaunchReturned and counts.
-            o.fx += PlayEffect.PurchaseFlowResult(input.result, mark?.takeIf { it.failedCode == null }?.launch)
+            o.fx += PlayEffect.PurchaseFlowResult(input.result, s.openSheet)
+            val ended = s.copy(openSheet = null)
             // Async ITEM_ALREADY_OWNED after the sheet opened: reconcile silently with a fresh lookup.
             return if (input.result.outcome == Outcome.ALREADY_OWNED) onRefreshRequested(ended, INTERNAL_REQUEST, o) else ended
         }
         // Events are facts whatever connection delivered them: never dropped because a connection ended.
         val relevant = input.purchases.filter { it.state != PurchaseState.OTHER }
         // One sheet, one ending: its purchase arriving ends it too.
-        val sheetEnded = mark != null && mark.failedCode == null && relevant.any { mark.launch.product.id in it.productIds }
+        val sheet = s.openSheet
+        val sheetEnded = sheet != null && relevant.any { sheet.product.id in it.productIds }
         val next = s.copy(
             events = s.events + relevant.map { EventEntry(it, s.seq, typeOf(it)) },
-            lastLaunch = if (sheetEnded) null else mark,
+            openSheet = if (sheetEnded) null else sheet,
         )
         val confirmed = relevant.filter { it.isOwned && isKnown(it) }
         report(next, if (confirmed.isNotEmpty()) ProviderAnswer.Confirmed(knownIds(confirmed), complete = false) else null, o)
@@ -400,9 +397,10 @@ internal class PlayReducer(config: EntitlementConfig) : ProviderReducer<PlayStat
     }
 
     private fun onLaunchReturned(s: PlayState, input: PlayInput.LaunchReturned, o: Out): PlayState {
-        val failed = input.result.outcome != Outcome.OK
-        val marked = s.copy(lastLaunch = LaunchMark(input.launch, input.result.code.takeIf { failed }))
-        return if (failed) onActionFailed(marked, PlayInput.ActionFailed(input.result, input.startSeq, input.connId), o) else marked
+        // A new launch ends the wait for an older launch's echo: one that never came must not swallow this sheet's ending.
+        if (input.result.outcome == Outcome.OK) return s.copy(openSheet = input.launch, launchEcho = null)
+        val marked = s.copy(launchEcho = input.result.code)
+        return onActionFailed(marked, PlayInput.ActionFailed(input.result, input.startSeq, input.connId), o)
     }
 
     private fun acknowledge(s: PlayState, seen: List<Purchase>, o: Out): PlayState {
