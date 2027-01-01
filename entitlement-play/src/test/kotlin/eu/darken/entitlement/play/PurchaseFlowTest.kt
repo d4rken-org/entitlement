@@ -657,15 +657,15 @@ class PurchaseFlowTest {
     // ---- outcomes ----
 
     @Test
-    fun `an outcome names the launch whose sheet it ended, once`() = runTest {
+    fun `an outcome names the latest launch whose sheet opened, also after that sheet ended`() = runTest {
         val s = setup()
         val shown = s.billing.launch(activity, sub, base) as LaunchResult.SheetShown
         s.edge.purchasesUpdated(PlayResult(Codes.USER_CANCELED))
-        s.edge.purchasesUpdated(PlayResult(Codes.USER_CANCELED))
+        s.edge.purchasesUpdated(PlayResult(Codes.USER_CANCELED)) // Play repeating itself
         runCurrent()
         val outcomes = s.billing.purchaseOutcomes
         assertEquals(PurchaseOutcome(shown.launchId, PurchaseOutcome.Kind.Cancelled), outcomes.first())
-        assertEquals(PurchaseOutcome(null, PurchaseOutcome.Kind.Cancelled), outcomes.first())
+        assertEquals(PurchaseOutcome(shown.launchId, PurchaseOutcome.Kind.Cancelled), outcomes.first())
 
         val next = s.billing.launch(activity, sub, trial) as LaunchResult.SheetShown
         assertTrue(next.launchId > shown.launchId)
@@ -673,17 +673,143 @@ class PurchaseFlowTest {
         s.edge.purchasesUpdated(PlayResult(Codes.ITEM_ALREADY_OWNED))
         runCurrent()
         assertEquals(PurchaseOutcome(next.launchId, PurchaseOutcome.Kind.Failed(BillingFailure.OfferUnavailable(sub, trial))), outcomes.first())
-        assertEquals(PurchaseOutcome(null, PurchaseOutcome.Kind.AlreadyOwned), outcomes.first())
+        assertEquals(PurchaseOutcome(next.launchId, PurchaseOutcome.Kind.AlreadyOwned), outcomes.first())
     }
 
     @Test
-    fun `the sheet's purchase ends it`() = runTest {
+    fun `a callback after the sheet's purchase still names its launch`() = runTest {
         val s = setup()
-        s.billing.launch(activity, sub, base)
+        val shown = s.billing.launch(activity, sub, base) as LaunchResult.SheetShown
         s.edge.purchase(owned(SUB_ID, acknowledged = true))
+        runCurrent()
+        assertEquals(null, s.stack.store.providerState.openSheet) // the purchase ended the sheet
         s.edge.purchasesUpdated(PlayResult(Codes.ERROR))
         runCurrent()
-        assertEquals(PurchaseOutcome(null, PurchaseOutcome.Kind.Failed(BillingFailure.Internal(Codes.ERROR, ""))), s.billing.purchaseOutcomes.first())
+        val failed = PurchaseOutcome.Kind.Failed(BillingFailure.Internal(Codes.ERROR, ""))
+        assertEquals(PurchaseOutcome(shown.launchId, failed), s.billing.purchaseOutcomes.first())
+    }
+
+    @Test
+    fun `a leftover callback names its own sheet's launch, not a newer one`() = runTest {
+        val s = setup()
+        val first = s.billing.launch(activity, sub, base) as LaunchResult.SheetShown
+        s.edge.purchasesUpdated(PlayResult(Codes.USER_CANCELED)) // the first sheet ends
+        runCurrent()
+        // A second launch fails before a sheet opens; Play's echo of that failure is dropped.
+        s.edge.launchAnswer = { PlayResult(Codes.ERROR) }
+        assertIs<LaunchResult.Failed>(s.billing.launch(activity, sub, base))
+        runCurrent()
+        s.edge.purchasesUpdated(NET) // a leftover of the first sheet
+        // A third sheet opens and ends before the app collects anything.
+        s.edge.launchAnswer = { PlayResult.OK }
+        val third = s.billing.launch(activity, sub, base) as LaunchResult.SheetShown
+        s.edge.purchasesUpdated(PlayResult(Codes.USER_CANCELED))
+        runCurrent()
+        val outcomes = s.billing.purchaseOutcomes
+        assertEquals(PurchaseOutcome(first.launchId, PurchaseOutcome.Kind.Cancelled), outcomes.first())
+        assertEquals(PurchaseOutcome(first.launchId, PurchaseOutcome.Kind.Failed(BillingFailure.Network)), outcomes.first())
+        assertEquals(PurchaseOutcome(third.launchId, PurchaseOutcome.Kind.Cancelled), outcomes.first())
+    }
+
+    // ---- busy after a sheet ended with "already owned" ----
+
+    @Test
+    fun `a sheet ending with already owned is busy restoring until the silent lookup finishes`() = runTest {
+        val s = setup()
+        val busy = mutableListOf<BusyState>()
+        backgroundScope.launch { s.billing.busy.collect { busy += it } }
+        runCurrent()
+        val shown = s.billing.launch(activity, iap, null) as LaunchResult.SheetShown
+        runCurrent()
+        assertEquals(BusyState.Idle, s.billing.busy.value)
+        // Bought on another device while the sheet was open. The silent lookup's one-time query waits.
+        s.edge.answers[ONE_TIME] = null
+        s.edge.purchasesUpdated(PlayResult(Codes.ITEM_ALREADY_OWNED))
+        runCurrent()
+        assertEquals(BusyState.Restoring(iap), s.billing.busy.value)
+        assertEquals(LaunchResult.AlreadyBusy, s.billing.launch(activity, sub, base))
+        s.edge.client.answer(ONE_TIME, owned(IAP_ID))
+        runCurrent()
+        assertEquals(BusyState.Idle, s.billing.busy.value)
+        assertTrue(s.billing.snapshot().entitlement.isPro)
+        assertEquals(listOf(BusyState.Idle, BusyState.Launching(iap), BusyState.Idle, BusyState.Restoring(iap), BusyState.Idle), busy)
+        assertEquals(PurchaseOutcome(shown.launchId, PurchaseOutcome.Kind.AlreadyOwned), s.billing.purchaseOutcomes.first())
+    }
+
+    @Test
+    fun `a silent lookup that fails ends the busy state too`() = runTest {
+        val s = setup()
+        assertIs<LaunchResult.SheetShown>(s.billing.launch(activity, iap, null))
+        s.edge.answers[ONE_TIME] = null
+        s.edge.purchasesUpdated(PlayResult(Codes.ITEM_ALREADY_OWNED))
+        runCurrent()
+        assertEquals(BusyState.Restoring(iap), s.billing.busy.value)
+        s.edge.disconnect()
+        runCurrent()
+        assertEquals(BusyState.Idle, s.billing.busy.value)
+    }
+
+    @Test
+    fun `busy shows a running launch first, then the silent restore, and refuses a launch while either runs`() {
+        val tracker = BusyTracker()
+        assertTrue(tracker.tryLaunch(sub))
+        tracker.reconciling(iap)
+        assertEquals(BusyState.Launching(sub), tracker.state.value)
+        assertFalse(tracker.tryLaunch(iap))
+        tracker.launchEnded()
+        assertEquals(BusyState.Restoring(iap), tracker.state.value)
+        assertFalse(tracker.tryLaunch(iap))
+        tracker.reconciling(null)
+        assertEquals(BusyState.Idle, tracker.state.value)
+        assertTrue(tracker.tryLaunch(iap))
+    }
+
+    @Test
+    fun `the reducer reconciles until the last internal request is answered, whichever way`(): Unit = with(Harness()) {
+        ready()
+        val sheet = SheetLaunch(1L, iap, null)
+        feed(PlayInput.LaunchReturned(sheet, PlayResult.OK, state.seq, state.connId))
+        val alreadyOwned = PlayInput.PurchasesUpdated(PlayResult(Codes.ITEM_ALREADY_OWNED), emptyList())
+
+        // Queued behind a Restore's lookup, which started before the callback: the next lookup answers it.
+        refresh(7L)
+        feed(alreadyOwned)
+        assertEquals(iap, state.reconciling)
+        answer(ONE_TIME)
+        answer(SUBSCRIPTION)
+        assertEquals(iap, state.reconciling)
+        answer(ONE_TIME, owned(IAP_ID))
+        answer(SUBSCRIPTION)
+        assertEquals(null, state.reconciling)
+
+        // Waiting for a connection: the failed attempt answers it. The sheet had ended; its launch still names the product.
+        lose(NET)
+        feed(alreadyOwned)
+        assertEquals(iap, state.reconciling)
+        lose(NET)
+        assertEquals(null, state.reconciling)
+
+        // A reducer failure abandons the lookup it waited on, and answers it.
+        feed(PlayInput.ReconnectDue(state.connId))
+        up()
+        feed(alreadyOwned)
+        answer(ONE_TIME)
+        answer(SUBSCRIPTION) // the initial lookup; the internal request's own starts
+        assertEquals(iap, state.reconciling)
+        recover()
+        assertEquals(null, state.reconciling)
+
+        assertEquals(List(3) { listOf(PlayEffect.Reconciling(iap), PlayEffect.Reconciling(null)) }.flatten(), all<PlayEffect.Reconciling>())
+    }
+
+    @Test
+    fun `already owned with no sheet ever opened reconciles without a busy product`(): Unit = with(Harness()) {
+        ready()
+        feed(PlayInput.PurchasesUpdated(PlayResult(Codes.ITEM_ALREADY_OWNED), emptyList()))
+        assertTrue(state.lookup != null)
+        assertEquals(null, state.reconciling)
+        assertEquals(emptyList(), all<PlayEffect.Reconciling>())
+        assertEquals(listOf(PlayEffect.PurchaseFlowResult(PlayResult(Codes.ITEM_ALREADY_OWNED), null)), all<PlayEffect.PurchaseFlowResult>())
     }
 
     @Test

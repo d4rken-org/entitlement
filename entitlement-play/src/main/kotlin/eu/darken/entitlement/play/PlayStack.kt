@@ -43,6 +43,7 @@ internal class PlayStack(
     private val inbox = Inbox()
     private val live = LiveConnection()
     private val acks = AckRunner(ownScope, inbox, live, scheduler, diagnostics, timings)
+    private val busy = BusyTracker()
 
     val store: EntitlementStore<PlayState>
     val purchases: PurchaseFlow
@@ -53,7 +54,7 @@ internal class PlayStack(
         store = EntitlementStore(
             scope,
             Engine(Policy(PolicyCatalog.from(config), Source.PLAY), PlayReducer(config)),
-            PlayDriver(port, ownScope, inbox, live, acks, diagnostics, timings),
+            PlayDriver(port, ownScope, inbox, live, acks, diagnostics, timings, busy::reconciling),
             storage,
             clock,
             hooks,
@@ -63,7 +64,7 @@ internal class PlayStack(
             dispatcher = dispatcher,
         )
         inbox.post = store::post
-        purchases = PurchaseFlow(ownScope, config, store, inbox, live, scheduler, diagnostics, timings, main)
+        purchases = PurchaseFlow(ownScope, config, store, inbox, live, scheduler, diagnostics, timings, main, busy)
     }
 
     fun start() {

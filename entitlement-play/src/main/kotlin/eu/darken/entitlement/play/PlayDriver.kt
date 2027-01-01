@@ -2,6 +2,7 @@ package eu.darken.entitlement.play
 
 import eu.darken.entitlement.EntitlementHooks
 import eu.darken.entitlement.LogPriority
+import eu.darken.entitlement.ProProduct
 import eu.darken.entitlement.ProductType
 import eu.darken.entitlement.core.Attempt
 import eu.darken.entitlement.core.Effect
@@ -131,6 +132,7 @@ internal class PlayDriver(
     private val acks: AckRunner,
     private val diagnostics: Diagnostics,
     private val timings: PlayTimings = PlayTimings(),
+    private val reconciling: (ProProduct?) -> Unit = {},
 ) : ProviderDriver<PlayState> {
 
     private val connections = ConcurrentHashMap<Long, Connection>()
@@ -148,6 +150,7 @@ internal class PlayDriver(
             }
             is PlayEffect.Acknowledge -> acks.enqueue(effect.purchase, state.seq, effect.rescueFromMs)
             is PlayEffect.PurchaseFlowResult -> Unit // an OutwardEvent: see EntitlementStore.outward
+            is PlayEffect.Reconciling -> reconciling(effect.product)
             else -> return false
         }
         return true

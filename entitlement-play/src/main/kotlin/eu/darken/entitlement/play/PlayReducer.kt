@@ -47,9 +47,12 @@ internal sealed interface PlayEffect : Effect {
     data class Acknowledge(val purchase: Purchase, val rescueFromMs: Long = purchase.purchaseTime) : PlayEffect
     /**
      * How a payment attempt ended (non-OK onPurchasesUpdated), for the purchase flow. Not an entitlement fact. [launch]:
-     * the launch whose sheet it ended, when known.
+     * the open sheet's launch, else the latest one whose sheet opened; null if none did.
      */
     data class PurchaseFlowResult(val result: PlayResult, val launch: SheetLaunch? = null) : PlayEffect, OutwardEvent
+
+    /** [PlayState.reconciling] changed, for the purchase flow's busy state. */
+    data class Reconciling(val product: ProProduct?) : PlayEffect
 }
 
 internal sealed interface TypeResult {
@@ -60,8 +63,11 @@ internal sealed interface TypeResult {
 /** One call of the purchase flow's launch. */
 internal data class SheetLaunch(val id: Long, val product: ProProduct, val offer: Offer?)
 
-/** Carried in a lookup's reply ([ProviderReply.detail]): what an ack sweep over that commit has to acknowledge. */
+/** What an ack sweep over a lookup's commit has to acknowledge. */
 internal data class AckCandidates(val seq: Long, val purchases: List<Purchase>)
+
+/** Carried in a lookup's reply ([ProviderReply.detail]): the product types that answered, and the ack candidates. */
+internal data class LookupDetail(val answered: Set<ProductType>, val unacknowledged: AckCandidates)
 
 internal data class EventEntry(val purchase: Purchase, val seq: Long, val type: ProductType?)
 
@@ -114,6 +120,10 @@ internal data class PlayState(
     val ackedTokens: Set<String> = emptySet(),
     /** The latest launch whose sheet opened and hasn't ended yet. */
     val openSheet: SheetLaunch? = null,
+    /** The latest launch whose sheet opened, ended or not: Play can call back for a sheet after it ended. */
+    val lastSheet: SheetLaunch? = null,
+    /** The product of a sheet Play ended with "already owned", while the silent lookup for it waits or runs. */
+    val reconciling: ProProduct? = null,
     /** The code launchBillingFlow last returned as a failure, until its echo on the purchases listener arrives. */
     val launchEcho: Int? = null,
 )
@@ -170,7 +180,7 @@ internal class PlayReducer(config: EntitlementConfig) : ProviderReducer<PlayStat
             is PlayInput.ReconnectDue -> if (s.reconnectPending && input.connId == s.connId) connect(s, o) else s
             else -> state
         }
-        return ProviderStep(next, o.updates, o.fx, o.replies)
+        return ProviderStep(settleReconciling(state, next, o), o.updates, o.fx, o.replies)
     }
 
     /** After a reducer failure (a bug): drop the lookup, answer its waiters, reconnect. Events stay. */
@@ -181,7 +191,15 @@ internal class PlayReducer(config: EntitlementConfig) : ProviderReducer<PlayStat
         var next = s.copy(lookup = null)
         if (next.connUp) next = markLost(next, PlayResult(Codes.ERROR, "reducer failure"), o)
         abandoned?.waiters?.forEach { o.replies += ProviderReply(it, false, null) }
-        return ProviderStep(next, o.updates, o.fx, o.replies)
+        return ProviderStep(settleReconciling(state, next, o), o.updates, o.fx, o.replies)
+    }
+
+    /** Checked after every step: whichever path answered the last internal request ends [PlayState.reconciling]. */
+    private fun settleReconciling(before: PlayState, after: PlayState, o: Out): PlayState {
+        val waiting = INTERNAL_REQUEST in after.queuedRequests || after.lookup?.waiters?.contains(INTERNAL_REQUEST) == true
+        val next = if (after.reconciling != null && !waiting) after.copy(reconciling = null) else after
+        if (next.reconciling != before.reconciling) o.fx += PlayEffect.Reconciling(next.reconciling)
+        return next
     }
 
     private fun report(s: PlayState, answer: ProviderAnswer?, o: Out) {
@@ -355,8 +373,9 @@ internal class PlayReducer(config: EntitlementConfig) : ProviderReducer<PlayStat
                 .filter { it.isOwned && !it.acknowledged }
                 .distinctBy { it.token },
         )
+        val detail = LookupDetail(answered.keys, unacknowledged)
         lookup.waiters.forEach {
-            o.replies += ProviderReply(it, complete, failure?.toFailure(), confirmedIds, pendingIds, unacknowledged)
+            o.replies += ProviderReply(it, complete, failure?.toFailure(), confirmedIds, pendingIds, detail)
         }
         return next
     }
@@ -374,10 +393,14 @@ internal class PlayReducer(config: EntitlementConfig) : ProviderReducer<PlayStat
             // A non-OK purchase callback reports how one payment attempt ended, not what the user owns or whether
             // billing works here: BILLING_UNAVAILABLE in it ("can't charge this payment method") leaves availability
             // alone. A BILLING_UNAVAILABLE returned by launchBillingFlow itself arrives as LaunchReturned and counts.
-            o.fx += PlayEffect.PurchaseFlowResult(input.result, s.openSheet)
+            // A callback after the sheet ended still belongs to its launch: a newer sheet's callbacks only come after
+            // that sheet's LaunchReturned (PurchaseFlowTest: a leftover callback).
+            val sheet = s.openSheet ?: s.lastSheet
+            o.fx += PlayEffect.PurchaseFlowResult(input.result, sheet)
             val ended = s.copy(openSheet = null)
-            // Async ITEM_ALREADY_OWNED after the sheet opened: reconcile silently with a fresh lookup.
-            return if (input.result.outcome == Outcome.ALREADY_OWNED) onRefreshRequested(ended, INTERNAL_REQUEST, o) else ended
+            if (input.result.outcome != Outcome.ALREADY_OWNED) return ended
+            // Async ITEM_ALREADY_OWNED after the sheet opened: reconcile silently with a fresh lookup, busy meanwhile.
+            return onRefreshRequested(ended.copy(reconciling = sheet?.product ?: ended.reconciling), INTERNAL_REQUEST, o)
         }
         // Events are facts whatever connection delivered them: never dropped because a connection ended.
         val relevant = input.purchases.filter { it.state != PurchaseState.OTHER }
@@ -412,7 +435,7 @@ internal class PlayReducer(config: EntitlementConfig) : ProviderReducer<PlayStat
 
     private fun onLaunchReturned(s: PlayState, input: PlayInput.LaunchReturned, o: Out): PlayState {
         // A new launch ends the wait for an older launch's echo: one that never came must not swallow this sheet's ending.
-        if (input.result.outcome == Outcome.OK) return s.copy(openSheet = input.launch, launchEcho = null)
+        if (input.result.outcome == Outcome.OK) return s.copy(openSheet = input.launch, lastSheet = input.launch, launchEcho = null)
         val marked = s.copy(launchEcho = input.result.code)
         return onActionFailed(marked, PlayInput.ActionFailed(input.result, input.startSeq, input.connId), o)
     }

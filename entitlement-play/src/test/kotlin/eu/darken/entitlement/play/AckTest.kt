@@ -303,7 +303,7 @@ class AckTest {
             assertFalse(waiting.acknowledged)
             answer(SUBSCRIPTION, unacked, owned(IAP_ID), waiting)
             lose(DISCONNECTED)
-            val detail = all<Effect.Reply>().single { it.requestId == 7L }.report.detail as AckCandidates
+            val detail = (all<Effect.Reply>().single { it.requestId == 7L }.report.detail as LookupDetail).unacknowledged
             assertEquals(listOf(unacked.token), detail.purchases.map { it.token })
             assertEquals(listOf(unacked.token), all<PlayEffect.Acknowledge>().map { it.purchase.token })
         }
@@ -332,7 +332,7 @@ class AckTest {
         EntitlementView(Entitlement.Free(FreeBasis.NoHistory), settled = true, historyKnown = true, source = Source.PLAY),
         complete,
         null,
-        detail = AckCandidates(0L, purchases.toList()),
+        detail = LookupDetail(ProductType.entries.toSet(), AckCandidates(0L, purchases.toList())),
     )
 
     @Test

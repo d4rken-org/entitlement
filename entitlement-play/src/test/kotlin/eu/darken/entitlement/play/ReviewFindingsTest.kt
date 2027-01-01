@@ -430,7 +430,7 @@ class ReviewFindingsTest {
             val reply = all<Effect.Reply>().single().report
             assertEquals(Codes.BILLING_UNAVAILABLE, reply.failure!!.code)
             assertTrue(state.unavailable)
-            assertEquals(RestoreResult.Inconclusive(reply.view, BillingFailure.Unavailable), restoreResult(reply) { error("unused") })
+            assertEquals(RestoreResult.Inconclusive(reply.view, BillingFailure.Unavailable, partial = true), restoreResult(reply) { error("unused") })
         }
     }
 

@@ -145,8 +145,16 @@ sealed interface RestoreResult {
     /** Play is still processing a payment for a Pro product. */
     data class PaymentPending(override val view: EntitlementView) : RestoreResult
 
-    /** No complete answer: partial, failed or timed out. Grace may still apply; [view] says so. */
-    data class Inconclusive(override val view: EntitlementView, val cause: BillingFailure) : RestoreResult
+    /**
+     * No complete answer: partial, failed or timed out. Grace may still apply; [view] says so. [partial]: at least one
+     * product type answered, without a Pro purchase, and [cause] is why another didn't. One-time products answering
+     * while the subscriptions query times out gives `partial = true`; Play being unreachable gives `false`.
+     */
+    data class Inconclusive(
+        override val view: EntitlementView,
+        val cause: BillingFailure,
+        val partial: Boolean = false,
+    ) : RestoreResult
 }
 
 /** Why Play couldn't answer, classified for the app's error UI. */
@@ -202,7 +210,10 @@ internal fun restoreResult(report: LookupReport?, now: () -> EntitlementView): R
             RestoreResult.PaymentPending(v)
         report == null -> RestoreResult.Inconclusive(v, BillingFailure.Timeout)
         report.isComplete -> RestoreResult.NothingFound(v)
-        else -> RestoreResult.Inconclusive(v, report.failure.toBillingFailure())
+        else -> {
+            val answered = (report.detail as? LookupDetail)?.answered.orEmpty()
+            RestoreResult.Inconclusive(v, report.failure.toBillingFailure(), partial = answered.isNotEmpty())
+        }
     }
 }
 

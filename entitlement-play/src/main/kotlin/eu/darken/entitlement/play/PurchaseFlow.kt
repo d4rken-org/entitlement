@@ -46,9 +46,9 @@ internal class PurchaseFlow(
     private val diagnostics: Diagnostics,
     private val timings: PlayTimings,
     private val main: CoroutineContext,
+    private val tracker: BusyTracker,
 ) {
-    private val _busy = MutableStateFlow<BusyState>(BusyState.Idle)
-    val busy: StateFlow<BusyState> = _busy.asStateFlow()
+    val busy: StateFlow<BusyState> = tracker.state
 
     private val launchIds = AtomicLong(1L)
 
@@ -83,7 +83,7 @@ internal class PurchaseFlow(
 
     suspend fun launch(activity: Activity, target: ProProduct, offer: Offer?): LaunchResult {
         misuse(target, offer, launching = true)?.let { return LaunchResult.Failed(it) }
-        if (!_busy.compareAndSet(BusyState.Idle, BusyState.Launching(target))) return LaunchResult.AlreadyBusy
+        if (!tracker.tryLaunch(target)) return LaunchResult.AlreadyBusy
         // On the app's scope: the caller's cancellation (a closed screen) only abandons the wait.
         val job = scope.async {
             try {
@@ -97,7 +97,7 @@ internal class PurchaseFlow(
             }
         }
         // Also when the scope was cancelled before the body started.
-        job.invokeOnCompletion { _busy.value = BusyState.Idle }
+        job.invokeOnCompletion { tracker.launchEnded() }
         return job.await()
     }
 
@@ -121,7 +121,7 @@ internal class PurchaseFlow(
             Outcome.CANCELLED -> LaunchResult.Cancelled
             Outcome.ITEM_UNAVAILABLE -> unavailable
             Outcome.ALREADY_OWNED -> {
-                _busy.value = BusyState.Restoring(launch.product)
+                tracker.launchRestoring(launch.product)
                 alreadyOwnedResult(launch.product, store.refresh(timings.ownedRestoreMs)) { store.snapshot() }
             }
             else -> {
@@ -275,6 +275,48 @@ internal class PurchaseFlow(
         } ?: return null
         if (reportedMisuse.add(problem)) diagnostics.bug(IllegalArgumentException(problem))
         return BillingFailure.DeveloperError(Codes.DEVELOPER_ERROR, problem)
+    }
+}
+
+/**
+ * [BusyState] from its two sources: the launch in flight, and the silent lookup after a sheet ended with "already owned"
+ * ([PlayState.reconciling]). A running launch's state wins. Thread-safe.
+ */
+internal class BusyTracker {
+    private var launch: BusyState? = null
+    private var reconciling: ProProduct? = null
+    private val _state = MutableStateFlow<BusyState>(BusyState.Idle)
+    val state: StateFlow<BusyState> = _state.asStateFlow()
+
+    /** False while anything is busy. */
+    @Synchronized
+    fun tryLaunch(product: ProProduct): Boolean {
+        if (_state.value != BusyState.Idle) return false
+        launch = BusyState.Launching(product)
+        publish()
+        return true
+    }
+
+    @Synchronized
+    fun launchRestoring(product: ProProduct) {
+        launch = BusyState.Restoring(product)
+        publish()
+    }
+
+    @Synchronized
+    fun launchEnded() {
+        launch = null
+        publish()
+    }
+
+    @Synchronized
+    fun reconciling(product: ProProduct?) {
+        reconciling = product
+        publish()
+    }
+
+    private fun publish() {
+        _state.value = launch ?: reconciling?.let { BusyState.Restoring(it) } ?: BusyState.Idle
     }
 }
 
