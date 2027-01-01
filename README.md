@@ -117,6 +117,16 @@ entitlements.persistUpgrade() // Created, AlreadyUnlocked or NotConfirmed
 
 `eu.darken.entitlement.testing` has `FakeProGate` and `FakeProDisplay` for the apps' unit tests.
 
+`eu.darken.entitlement.play.testing.AckWorkFixture` builds the acknowledgement work the library enqueues (launch
+watch, rescue, periodic sweep) through the library's own scheduler, given the app's ack worker class, its package name
+and optionally a clock. An app test can enqueue it with WorkManager's test helpers, e.g. to check that
+the previous release's worker still runs work the new one enqueued:
+
+```kotlin
+val work = AckWorkFixture(PurchaseAckWorker::class.java, context.packageName).rescue(System.currentTimeMillis() + 60_000)
+WorkManager.getInstance(context).enqueueUniqueWork(work.uniqueName, work.policy, work.request).result.get()
+```
+
 ## R8
 
 `entitlement-play` ships a consumer rule that keeps the names of all `ListenableWorker` subclasses, including the

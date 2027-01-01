@@ -11,6 +11,7 @@ import androidx.work.PeriodicWorkRequest
 import androidx.work.WorkRequest
 import androidx.work.WorkerParameters
 import com.google.common.util.concurrent.ListenableFuture
+import eu.darken.entitlement.play.testing.AckWorkFixture
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.test.runTest
@@ -133,5 +134,45 @@ class AckSchedulerTest {
         assertFailsWith<IllegalStateException> { scheduler.armLaunchWatch() }
         assertFailsWith<IllegalStateException> { scheduler.armPeriodicSweep() }
         assertFailsWith<IllegalStateException> { scheduler.disarmPeriodicSweep() }
+    }
+
+    private val fixture = AckWorkFixture(TestAckWorker::class.java, "eu.darken.app", clock = { now })
+
+    /** Equal apart from the random id every request gets. */
+    private fun assertSameWork(expected: Enqueued, name: String, policy: Any, request: WorkRequest) {
+        assertEquals(expected.name, name)
+        assertEquals(expected.policy, policy)
+        assertEquals(expected.request::class, request::class)
+        assertEquals(expected.request.tags, request.tags)
+        assertEquals(expected.request.workSpec.copy(id = request.workSpec.id), request.workSpec)
+    }
+
+    @Test
+    fun `the fixture builds the launch watch the scheduler enqueues`() = runTest {
+        val enqueuer = RecordingEnqueuer()
+        scheduler(enqueuer).armLaunchWatch()
+        val work = fixture.launchWatch()
+        assertSameWork(enqueuer.enqueued.single(), work.uniqueName, work.policy, work.request)
+    }
+
+    @Test
+    fun `the fixture builds the rescue the scheduler enqueues`() = runTest {
+        val enqueuer = RecordingEnqueuer()
+        scheduler(enqueuer).armRescue(now + 60_000L)
+        val work = fixture.rescue(now + 60_000L)
+        assertSameWork(enqueuer.enqueued.single(), work.uniqueName, work.policy, work.request)
+    }
+
+    @Test
+    fun `the fixture builds the periodic sweep the scheduler enqueues`() = runTest {
+        val enqueuer = RecordingEnqueuer()
+        scheduler(enqueuer).armPeriodicSweep()
+        val work = fixture.periodicSweep()
+        assertSameWork(enqueuer.enqueued.single(), work.uniqueName, work.policy, work.request)
+    }
+
+    @Test
+    fun `the fixture refuses a rescue the scheduler wouldn't enqueue`() {
+        assertFailsWith<IllegalArgumentException> { fixture.rescue(now) }
     }
 }
