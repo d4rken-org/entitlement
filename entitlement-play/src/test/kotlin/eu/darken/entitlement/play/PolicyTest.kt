@@ -122,7 +122,7 @@ class PolicyTest {
         answer(ONE_TIME)
         answer(SUBSCRIPTION, payment)
         assertTrue(all<PlayEffect.Acknowledge>().isEmpty())
-        val detail = all<Effect.Reply>().single().report.detail as AckCandidates
+        val detail = (all<Effect.Reply>().single().report.detail as LookupDetail).unacknowledged
         assertTrue(detail.purchases.isEmpty())
     }
 

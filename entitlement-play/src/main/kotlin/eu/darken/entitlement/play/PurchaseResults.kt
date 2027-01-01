@@ -53,7 +53,7 @@ sealed interface LaunchResult {
     /** The sheet is open. How it ends arrives through the views and [PlayBilling.purchaseOutcomes], with [launchId]. */
     data class SheetShown(val launchId: Long) : LaunchResult
 
-    /** Another launch is in flight ([PlayBilling.busy]). */
+    /** [PlayBilling.busy] isn't [BusyState.Idle]: another launch is in flight, or a silent restore runs. */
     data object AlreadyBusy : LaunchResult
 
     /** The check inside the launch said no. */
@@ -77,12 +77,19 @@ sealed interface LaunchResult {
     data class Failed(val cause: BillingFailure) : LaunchResult
 }
 
-/** How a sheet ended without a purchase. [launchId]: the launch it belongs to, null when not known. */
+/**
+ * How a sheet ended without a purchase. [launchId]: the open sheet's launch, else the latest launch whose sheet opened,
+ * also when Play calls back again after that sheet ended. Null only if no sheet opened in this process yet (a purchase
+ * started outside the app).
+ */
 data class PurchaseOutcome(val launchId: Long?, val kind: Kind) {
     sealed interface Kind {
         data object Cancelled : Kind
 
-        /** Play said the product is already owned; a silent lookup is reconciling it. */
+        /**
+         * Play said the product is already owned; a silent lookup is reconciling it, and [PlayBilling.busy] is
+         * [BusyState.Restoring] until it finishes.
+         */
         data object AlreadyOwned : Kind
 
         data class Failed(val cause: BillingFailure) : Kind
@@ -96,6 +103,9 @@ sealed interface BusyState {
     /** A launch for [product] is checking Play or opening the sheet. */
     data class Launching(val product: ProProduct) : BusyState
 
-    /** Play said [product] is already owned; the launch is restoring it silently before it returns. */
+    /**
+     * Play said [product] is already owned, and the library is restoring it silently: inside [PlayBilling.launch] before
+     * it returns, or after a sheet ended that way ([PurchaseOutcome.Kind.AlreadyOwned]) until the lookup finishes.
+     */
     data class Restoring(val product: ProProduct) : BusyState
 }

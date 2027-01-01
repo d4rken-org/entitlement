@@ -12,6 +12,7 @@ import eu.darken.entitlement.ProDecision
 import eu.darken.entitlement.ProductType.ONE_TIME
 import eu.darken.entitlement.ProductType.SUBSCRIPTION
 import eu.darken.entitlement.Source
+import eu.darken.entitlement.core.Effect
 import eu.darken.entitlement.core.ForegroundSource
 import eu.darken.entitlement.core.InertEntitlements
 import eu.darken.entitlement.core.LookupReport
@@ -118,12 +119,14 @@ class PlayBillingTest {
         val inconclusive = billing.restore()
         assertIs<RestoreResult.Inconclusive>(inconclusive)
         assertEquals(BillingFailure.Network, inconclusive.cause)
+        assertTrue(inconclusive.partial) // the subscriptions answered
         assertIs<ProBasis.Grace>((inconclusive.view.entitlement as Entitlement.Pro).basis) // the first restore's history
 
         edge.answers[SUBSCRIPTION] = { PlayResult(Codes.NETWORK_ERROR) to emptyList() }
         val bothFailed = billing.restore()
         assertIs<RestoreResult.Inconclusive>(bothFailed)
         assertEquals(BillingFailure.Network, bothFailed.cause)
+        assertFalse(bothFailed.partial)
         assertIs<ProBasis.Grace>((bothFailed.view.entitlement as Entitlement.Pro).basis)
     }
 
@@ -137,7 +140,21 @@ class PlayBillingTest {
         val result = billing.restore(timeoutMs = 1_000L)
         assertIs<RestoreResult.Inconclusive>(result)
         assertEquals(BillingFailure.Timeout, result.cause)
+        assertFalse(result.partial)
         assertEquals(billing.snapshot(), result.view)
+    }
+
+    @Test
+    fun `a restore whose connection drops after one product type answered is partial`(): Unit = with(Harness()) {
+        ready()
+        refresh(7L)
+        answer(ONE_TIME)
+        lose(DISCONNECTED)
+        val reply = all<Effect.Reply>().single { it.requestId == 7L }.report
+        assertEquals(
+            RestoreResult.Inconclusive(reply.view, BillingFailure.ServiceUnavailable, partial = true),
+            restoreResult(reply) { error("unused") },
+        )
     }
 
     @Test
@@ -153,6 +170,7 @@ class PlayBillingTest {
         val inconclusive = result.await()
         assertIs<RestoreResult.Inconclusive>(inconclusive)
         assertEquals(BillingFailure.Unavailable, inconclusive.cause)
+        assertFalse(inconclusive.partial)
     }
 
     @Test
@@ -277,6 +295,10 @@ class PlayBillingTest {
         val unknownWaiting = view(pending = listOf(PendingPayment(listOf("legacy"), null)))
         assertEquals(RestoreResult.NothingFound(unknownWaiting), restoreResult(report(unknownWaiting, true), reread))
         assertEquals(RestoreResult.Inconclusive(unknownWaiting, BillingFailure.Network), restoreResult(report(unknownWaiting, false), reread))
+        val halfAnswered = report(v0, false).copy(detail = LookupDetail(setOf(ONE_TIME), AckCandidates(0L, emptyList())))
+        assertEquals(RestoreResult.Inconclusive(v0, BillingFailure.Network, partial = true), restoreResult(halfAnswered, reread))
+        val noneAnswered = report(v0, false).copy(detail = LookupDetail(emptySet(), AckCandidates(0L, emptyList())))
+        assertEquals(RestoreResult.Inconclusive(v0, BillingFailure.Network, partial = false), restoreResult(noneAnswered, reread))
         assertEquals(RestoreResult.Restored(v0), restoreResult(report(v0, true, listOf(SUB_ID), listOf(IAP_ID)), reread))
         assertEquals(RestoreResult.Inconclusive(v0, BillingFailure.Internal(Codes.ERROR, "")), restoreResult(LookupReport(v0, false, null), reread))
 

@@ -111,7 +111,7 @@ internal class AckRunner(
     private suspend fun sweepOnce(refresh: suspend () -> LookupReport?): AckSweepResult {
         val startedAt = ackClock.get()
         val report = refresh() ?: return AckSweepResult.RETRY
-        val candidates = report.detail as? AckCandidates
+        val candidates = (report.detail as? LookupDetail)?.unacknowledged
         // A running acknowledgement holds the lock; one that doesn't finish in time leaves the outcome open. The
         // timeout can fire after lock() returned, so ownership is tracked and released outside the timed block.
         var locked = false
