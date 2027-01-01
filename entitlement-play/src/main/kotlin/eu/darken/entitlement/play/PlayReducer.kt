@@ -93,6 +93,8 @@ internal data class PlayState(
     val upSinceSeq: Long = 0L,
     val failStreak: Int = 0,
     val reconnectPending: Boolean = false,
+    /** Someone needed billing while a connection attempt was running: if it fails, try again at once, once. */
+    val demandWhileConnecting: Boolean = false,
     val snapshots: Map<ProductType, List<Purchase>> = emptyMap(),
     val events: List<EventEntry> = emptyList(),
     val lastLookup: LastLookup? = null,
@@ -194,7 +196,7 @@ internal class PlayReducer(config: EntitlementConfig) : ProviderReducer<PlayStat
     private fun onConnectionUp(s: PlayState, input: PlayInput.ConnectionUp, o: Out): PlayState {
         // A late setup success for an attempt that already failed doesn't revive it; the backoff decides.
         if (input.connId != s.connId || s.connUp || s.reconnectPending) return s
-        val up = s.copy(connUp = true, upSinceSeq = s.seq)
+        val up = s.copy(connUp = true, upSinceSeq = s.seq, demandWhileConnecting = false)
         return startLookup(up, initial = true, waiters = up.queuedRequests, o).copy(queuedRequests = emptyList())
     }
 
@@ -223,7 +225,7 @@ internal class PlayReducer(config: EntitlementConfig) : ProviderReducer<PlayStat
             availabilitySeq = s.seq,
             settled = true,
         )
-        o.fx += PlayEffect.ScheduleReconnect(s.connId, backoffMs(streak))
+        if (!s.demandWhileConnecting) o.fx += PlayEffect.ScheduleReconnect(s.connId, backoffMs(streak))
         report(next, if (next.unavailable) ProviderAnswer.Unavailable else ProviderAnswer.TemporaryFailure, o)
         // Requests waiting for a connection get this failure now, not a timeout: a device without Play billing answers
         // a Restore with "unavailable" at once. A caller who still wants a fresh answer asks again.
@@ -231,11 +233,15 @@ internal class PlayReducer(config: EntitlementConfig) : ProviderReducer<PlayStat
             next.queuedRequests.forEach { o.replies += ProviderReply(it, false, decisive.toFailure()) }
             next = next.copy(queuedRequests = emptyList())
         }
-        return next
+        return if (s.demandWhileConnecting) connect(next.copy(demandWhileConnecting = false), o) else next
     }
 
-    private fun onDemand(s: PlayState, o: Out): PlayState =
-        if (s.started && s.reconnectPending) connect(s, o) else s
+    private fun onDemand(s: PlayState, o: Out): PlayState = when {
+        !s.started || s.connUp -> s
+        s.reconnectPending -> connect(s, o)
+        // An attempt is running: it may still come up; if it fails, the demand skips that failure's backoff.
+        else -> s.copy(demandWhileConnecting = true)
+    }
 
     // ---- lookups ----
 
@@ -452,12 +458,13 @@ internal class PlayReducer(config: EntitlementConfig) : ProviderReducer<PlayStat
             liveAbsent = known.isEmpty() && last?.isComplete == true,
             unavailable = state.unavailable,
             settled = state.settled,
-            owned = owned.map { it.toHolding() },
+            // Newest first, whatever product type each came from.
+            owned = owned.sortedByDescending { it.purchaseTime }.map { it.toHolding() },
             // Pending payments come from everything retained (a failed type's snapshot, a dropped connection): the
             // user must keep seeing why the buy buttons are locked. Grants nothing.
             pending = retainedPurchases(state).filter { p ->
                 p.state == PurchaseState.PENDING && owned.none { it.token == p.token }
-            }.map { it.toHolding() },
+            }.sortedByDescending { it.purchaseTime }.map { it.toHolding() },
             upgradedAt = known.maxOfOrNull { it.purchaseTime },
         )
     }

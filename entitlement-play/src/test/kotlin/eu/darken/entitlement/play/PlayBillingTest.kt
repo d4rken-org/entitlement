@@ -84,6 +84,14 @@ class PlayBillingTest {
         edge.up()
         runCurrent()
         assertIs<RestoreResult.NothingFound>(billing.restore())
+
+        val returning = FakePort(backgroundScope)
+        val withHistory = billing(returning, FakeStorage(confirmedAt(now - DAY)))
+        returning.up()
+        runCurrent()
+        val result = withHistory.restore()
+        assertIs<RestoreResult.NothingFound>(result)
+        assertEquals(Entitlement.Free(FreeBasis.ConfirmedAbsent), result.view.entitlement)
     }
 
     @Test
@@ -110,6 +118,13 @@ class PlayBillingTest {
         val inconclusive = billing.restore()
         assertIs<RestoreResult.Inconclusive>(inconclusive)
         assertEquals(BillingFailure.Network, inconclusive.cause)
+        assertIs<ProBasis.Grace>((inconclusive.view.entitlement as Entitlement.Pro).basis) // the first restore's history
+
+        edge.answers[SUBSCRIPTION] = { PlayResult(Codes.NETWORK_ERROR) to emptyList() }
+        val bothFailed = billing.restore()
+        assertIs<RestoreResult.Inconclusive>(bothFailed)
+        assertEquals(BillingFailure.Network, bothFailed.cause)
+        assertIs<ProBasis.Grace>((bothFailed.view.entitlement as Entitlement.Pro).basis)
     }
 
     @Test
@@ -261,6 +276,7 @@ class PlayBillingTest {
         assertEquals(RestoreResult.PaymentPending(waiting), restoreResult(report(waiting, true), reread))
         val unknownWaiting = view(pending = listOf(PendingPayment(listOf("legacy"), null)))
         assertEquals(RestoreResult.NothingFound(unknownWaiting), restoreResult(report(unknownWaiting, true), reread))
+        assertEquals(RestoreResult.Inconclusive(unknownWaiting, BillingFailure.Network), restoreResult(report(unknownWaiting, false), reread))
         assertEquals(RestoreResult.Restored(v0), restoreResult(report(v0, true, listOf(SUB_ID), listOf(IAP_ID)), reread))
         assertEquals(RestoreResult.Inconclusive(v0, BillingFailure.Internal(Codes.ERROR, "")), restoreResult(LookupReport(v0, false, null), reread))
 
