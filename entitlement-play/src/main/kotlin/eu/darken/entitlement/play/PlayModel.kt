@@ -1,5 +1,6 @@
 package eu.darken.entitlement.play
 
+import eu.darken.entitlement.ProductType
 import eu.darken.entitlement.core.Holding
 import eu.darken.entitlement.core.Outcome
 import eu.darken.entitlement.core.ProviderFailure
@@ -68,3 +69,30 @@ internal data class PlayResult(val code: Int, val debugMessage: String = "") {
 internal fun PlayResult.toFailure() = ProviderFailure(outcome, code, debugMessage)
 
 internal fun Purchase.toHolding() = Holding(token, productIds, autoRenewing, purchaseTime, acknowledged)
+
+/** One product's details from Play, reduced to what offers and launches need. The edge maps ProductDetails into this. */
+internal data class Details(
+    val productId: String,
+    /** Null for a product type this library doesn't sell. */
+    val type: ProductType?,
+    /** One-time products: the price Play shows. */
+    val oneTimePrice: String?,
+    /** Subscriptions: every offer Play returned. */
+    val offers: List<OfferDetails>,
+    /** BillingClient's ProductDetails, handed back to launchBillingFlow. */
+    val handle: Any,
+)
+
+internal data class OfferDetails(
+    val basePlanId: String,
+    val offerId: String?,
+    val offerToken: String,
+    val phases: List<PricingPhase>,
+)
+
+internal data class PricingPhase(val formattedPrice: String, val billingPeriod: String, val priceMicros: Long)
+
+/** A product Play didn't return details for, and why (UnfetchedProduct.StatusCode). */
+internal data class Unfetched(val productId: String, val type: ProductType?, val invalidIdFormat: Boolean, val status: Int)
+
+internal data class DetailsAnswer(val details: List<Details>, val unfetched: List<Unfetched> = emptyList())

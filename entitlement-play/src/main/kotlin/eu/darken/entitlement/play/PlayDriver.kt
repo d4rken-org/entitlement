@@ -13,6 +13,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
@@ -27,6 +29,12 @@ internal data class PlayTimings(
     val ackAttempts: Int = 3,
     /** Attempt n waits n times this before the next one: 3 s, 6 s. */
     val ackRetryBaseMs: Long = 3_000L,
+    /** The purchase check inside a launch. */
+    val launchCheckMs: Long = 10_000L,
+    /** Product details and opening the sheet, the wait for a connection included. A cold Play can take 8 s for details. */
+    val launchMs: Long = 30_000L,
+    /** The silent restore after Play said "already owned". */
+    val ownedRestoreMs: Long = 15_000L,
     /** After a pass left a purchase unacknowledged for a transient reason. */
     val ackRedriveMs: Long = 5 * 60_000L,
     /** How long a sweep waits for acknowledgements already running. */
@@ -63,6 +71,16 @@ internal class LiveConnection {
         }
     }
 }
+
+/** The live connection, or the next one; asking for it cuts a reconnect backoff short. Unbounded: callers bound it. */
+internal suspend fun LiveConnection.await(inbox: Inbox): Connection = current.value ?: run {
+    inbox.post(PlayInput.Demand)
+    current.filterNotNull().first()
+}
+
+/** The cause's class and stack, not its message or cause chain: those come from code outside the library. */
+internal fun sanitized(what: String, e: Exception) =
+    IllegalStateException("$what: ${e::class.java.name}").apply { stackTrace = e.stackTrace }
 
 /** One BillingClient and the id of the connection it serves. */
 internal class Connection(val id: Long, val client: BillingClientPort.Client) {

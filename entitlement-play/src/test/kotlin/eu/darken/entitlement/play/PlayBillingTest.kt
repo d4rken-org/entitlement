@@ -169,7 +169,7 @@ class PlayBillingTest {
         var posted: (() -> Unit)? = null
         val stack = PlayStack(
             backgroundScope, CONFIG, FakePort(backgroundScope), FakeStorage(), { now }, TestHooks(), scheduler,
-            dispatcher = EmptyCoroutineContext, afterAppStart = { posted = it },
+            main = EmptyCoroutineContext, dispatcher = EmptyCoroutineContext, afterAppStart = { posted = it },
         )
         stack.start()
         runCurrent()

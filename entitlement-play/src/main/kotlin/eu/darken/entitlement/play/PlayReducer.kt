@@ -1,6 +1,8 @@
 package eu.darken.entitlement.play
 
 import eu.darken.entitlement.EntitlementConfig
+import eu.darken.entitlement.Offer
+import eu.darken.entitlement.ProProduct
 import eu.darken.entitlement.ProductType
 import eu.darken.entitlement.core.Effect
 import eu.darken.entitlement.core.Input
@@ -26,6 +28,12 @@ internal sealed interface PlayInput : Input {
         override fun toString() = "AckFinished(acknowledged=$acknowledged)"
     }
 
+    /**
+     * launchBillingFlow for [launch] returned [result], posted on the main thread before it runs anything else. A non-OK
+     * [result] also counts like [ActionFailed].
+     */
+    data class LaunchReturned(val launch: SheetLaunch, val result: PlayResult, val startSeq: Long, val connId: Long) : PlayInput
+
     /** Re-run acknowledgements that ended without success, without waiting for a fresh sighting. */
     data object AckRedrive : PlayInput
     /** Someone wants billing now: cut a pending reconnect backoff short. */
@@ -40,14 +48,23 @@ internal sealed interface PlayEffect : Effect {
     data class ScheduleReconnect(val connId: Long, val delayMs: Long) : PlayEffect
     /** [rescueFromMs]: the newest purchase time of this sighting, so the safety net's deadline covers all of it. */
     data class Acknowledge(val purchase: Purchase, val rescueFromMs: Long = purchase.purchaseTime) : PlayEffect
-    /** How a payment attempt ended (non-OK onPurchasesUpdated), for the purchase flow. Not an entitlement fact. */
-    data class PurchaseFlowResult(val result: PlayResult) : PlayEffect, OutwardEvent
+    /**
+     * How a payment attempt ended (non-OK onPurchasesUpdated), for the purchase flow. Not an entitlement fact. [launch]:
+     * the launch whose sheet it ended, when known.
+     */
+    data class PurchaseFlowResult(val result: PlayResult, val launch: SheetLaunch? = null) : PlayEffect, OutwardEvent
 }
 
 internal sealed interface TypeResult {
     data class Answered(val purchases: List<Purchase>) : TypeResult
     data class Failed(val result: PlayResult) : TypeResult
 }
+
+/** One call of the purchase flow's launch. */
+internal data class SheetLaunch(val id: Long, val product: ProProduct, val offer: Offer?)
+
+/** The latest launch: its sheet is open ([failedCode] null), or launchBillingFlow returned [failedCode]. */
+internal data class LaunchMark(val launch: SheetLaunch, val failedCode: Int?)
 
 /** Carried in a lookup's reply ([ProviderReply.detail]): what an ack sweep over that commit has to acknowledge. */
 internal data class AckCandidates(val seq: Long, val purchases: List<Purchase>)
@@ -96,6 +113,7 @@ internal data class PlayState(
     val ackInFlight: Set<String> = emptySet(),
     /** Tokens Play confirmed acknowledging in this process. Only a re-drive skips them; a fresh sighting re-acks. */
     val ackedTokens: Set<String> = emptySet(),
+    val lastLaunch: LaunchMark? = null,
 )
 
 /**
@@ -132,6 +150,7 @@ internal class PlayReducer(config: EntitlementConfig) : ProviderReducer<PlayStat
             is PlayInput.QueryDone -> onQueryDone(s, input, o)
             is PlayInput.PurchasesUpdated -> onPurchasesUpdated(s, input, o)
             is PlayInput.ActionFailed -> onActionFailed(s, input, o)
+            is PlayInput.LaunchReturned -> onLaunchReturned(s, input, o)
             is PlayInput.AckFinished -> s.copy(
                 ackInFlight = s.ackInFlight - input.token,
                 ackedTokens = if (input.acknowledged) s.ackedTokens + input.token else s.ackedTokens,
@@ -337,17 +356,27 @@ internal class PlayReducer(config: EntitlementConfig) : ProviderReducer<PlayStat
     // ---- purchase events and other calls ----
 
     private fun onPurchasesUpdated(s: PlayState, input: PlayInput.PurchasesUpdated, o: Out): PlayState {
+        val mark = s.lastLaunch
         if (input.result.outcome != Outcome.OK) {
+            val ended = s.copy(lastLaunch = null)
+            // PBL 8.3's launchBillingFlow also hands a failure it returns to the purchases listener. launch() already
+            // answered that one, its already-owned restore included.
+            if (mark?.failedCode == input.result.code) return ended
             // A non-OK purchase callback reports how one payment attempt ended, not what the user owns or whether
             // billing works here: BILLING_UNAVAILABLE in it ("can't charge this payment method") leaves availability
-            // alone. A BILLING_UNAVAILABLE returned by launchBillingFlow itself arrives as ActionFailed and does count.
-            o.fx += PlayEffect.PurchaseFlowResult(input.result)
+            // alone. A BILLING_UNAVAILABLE returned by launchBillingFlow itself arrives as LaunchReturned and counts.
+            o.fx += PlayEffect.PurchaseFlowResult(input.result, mark?.takeIf { it.failedCode == null }?.launch)
             // Async ITEM_ALREADY_OWNED after the sheet opened: reconcile silently with a fresh lookup.
-            return if (input.result.outcome == Outcome.ALREADY_OWNED) onRefreshRequested(s, INTERNAL_REQUEST, o) else s
+            return if (input.result.outcome == Outcome.ALREADY_OWNED) onRefreshRequested(ended, INTERNAL_REQUEST, o) else ended
         }
         // Events are facts whatever connection delivered them: never dropped because a connection ended.
         val relevant = input.purchases.filter { it.state != PurchaseState.OTHER }
-        val next = s.copy(events = s.events + relevant.map { EventEntry(it, s.seq, typeOf(it)) })
+        // One sheet, one ending: its purchase arriving ends it too.
+        val sheetEnded = mark != null && mark.failedCode == null && relevant.any { mark.launch.product.id in it.productIds }
+        val next = s.copy(
+            events = s.events + relevant.map { EventEntry(it, s.seq, typeOf(it)) },
+            lastLaunch = if (sheetEnded) null else mark,
+        )
         val confirmed = relevant.filter { it.isOwned && isKnown(it) }
         report(next, if (confirmed.isNotEmpty()) ProviderAnswer.Confirmed(knownIds(confirmed), complete = false) else null, o)
         return acknowledge(next, relevant, o)
@@ -368,6 +397,12 @@ internal class PlayReducer(config: EntitlementConfig) : ProviderReducer<PlayStat
         } else {
             next
         }
+    }
+
+    private fun onLaunchReturned(s: PlayState, input: PlayInput.LaunchReturned, o: Out): PlayState {
+        val failed = input.result.outcome != Outcome.OK
+        val marked = s.copy(lastLaunch = LaunchMark(input.launch, input.result.code.takeIf { failed }))
+        return if (failed) onActionFailed(marked, PlayInput.ActionFailed(input.result, input.startSeq, input.connId), o) else marked
     }
 
     private fun acknowledge(s: PlayState, seen: List<Purchase>, o: Out): PlayState {

@@ -25,6 +25,19 @@ data class EntitlementConfig(
     }
 }
 
-data class ProProduct(val id: String, val type: ProductType)
+data class ProProduct(
+    val id: String,
+    val type: ProductType,
+    /** Subscriptions: the offers the app sells. Empty for a product the app no longer sells, and for one-time products. */
+    val offers: List<Offer> = emptyList(),
+) {
+    init {
+        require(type == ProductType.SUBSCRIPTION || offers.isEmpty()) { "Only a subscription has offers: $id" }
+        require(offers.distinct().size == offers.size) { "Offers configured more than once for $id" }
+    }
+}
+
+/** A subscription offer, as Play names it: the base plan, and the offer on it (null for the base plan itself). */
+data class Offer(val basePlanId: String, val offerId: String? = null)
 
 enum class ProductType { ONE_TIME, SUBSCRIPTION }

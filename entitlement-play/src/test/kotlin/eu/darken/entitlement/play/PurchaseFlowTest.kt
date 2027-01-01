@@ -1,0 +1,457 @@
+package eu.darken.entitlement.play
+
+import android.app.Activity
+import eu.darken.entitlement.Entitlement
+import eu.darken.entitlement.EntitlementConfig
+import eu.darken.entitlement.EntitlementView
+import eu.darken.entitlement.FreeBasis
+import eu.darken.entitlement.Offer
+import eu.darken.entitlement.OwnedPurchase
+import eu.darken.entitlement.PendingPayment
+import eu.darken.entitlement.ProProduct
+import eu.darken.entitlement.ProductType.ONE_TIME
+import eu.darken.entitlement.ProductType.SUBSCRIPTION
+import eu.darken.entitlement.Source
+import eu.darken.entitlement.core.InertEntitlements
+import eu.darken.entitlement.core.LookupReport
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
+import kotlin.coroutines.EmptyCoroutineContext
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertIs
+import kotlin.test.assertTrue
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class PurchaseFlowTest {
+    private val now = 100 * DAY
+    private val base = Offer("base-plan")
+    private val trial = Offer("base-plan", "trial")
+    private val sub = ProProduct(SUB_ID, SUBSCRIPTION, listOf(base, trial))
+    private val iap = ProProduct(IAP_ID, ONE_TIME)
+
+    /** No longer sold: a subscription without offers is never asked about. */
+    private val legacy = ProProduct("legacy.sub", SUBSCRIPTION)
+    private val config = EntitlementConfig(listOf(sub, iap, legacy))
+    private val activity = Activity()
+
+    private fun phase(price: String, period: String, micros: Long) = PricingPhase(price, period, micros)
+
+    private fun subDetails(vararg offers: OfferDetails, id: String = SUB_ID) = Details(id, SUBSCRIPTION, null, offers.toList(), Unit)
+
+    private val baseOffer = OfferDetails("base-plan", null, "token-base", listOf(phase("€2.99", "P1M", 2_990_000)))
+    private val trialOffer = OfferDetails(
+        "base-plan", "trial", "token-trial",
+        listOf(phase("Free", "P1W", 0), phase("€2.99", "P1M", 2_990_000)),
+    )
+    private val iapDetails = Details(IAP_ID, ONE_TIME, "€9.99", emptyList(), Unit)
+
+    private class Setup(
+        val edge: FakePort,
+        val stack: PlayStack,
+        val billing: PlayBillingImpl,
+        val hooks: TestHooks,
+        val scheduler: FakeScheduler,
+    )
+
+    private fun TestScope.setup(connect: Boolean = true, configure: FakePort.() -> Unit = {}): Setup {
+        val edge = FakePort(backgroundScope)
+        edge.catalogue = listOf(subDetails(baseOffer, trialOffer), iapDetails)
+        edge.configure()
+        val hooks = TestHooks()
+        val scheduler = FakeScheduler(edge.events)
+        val stack = playStack(
+            backgroundScope, config, edge, FakeStorage(), { now + testScheduler.currentTime }, hooks,
+            EmptyCoroutineContext, scheduler,
+        )
+        stack.start()
+        runCurrent()
+        if (connect) {
+            edge.up()
+            runCurrent()
+        }
+        return Setup(edge, stack, PlayBillingImpl(stack) { null }, hooks, scheduler)
+    }
+
+    // ---- offers ----
+
+    @Test
+    fun `offers carry Play's price, period and trial, for what the app sells`() = runTest {
+        val s = setup()
+        val result = s.billing.offers()
+        assertIs<OffersResult.Loaded>(result)
+        assertEquals(
+            listOf(
+                ProductOffer(sub, base, "€2.99", "P1M", freeTrial = false),
+                ProductOffer(sub, trial, "€2.99", "P1M", freeTrial = true),
+                ProductOffer(iap, null, "€9.99", null, freeTrial = false),
+            ),
+            result.offers,
+        )
+        assertEquals(emptyList(), result.unavailable)
+        assertEquals(null, result.failure)
+        // One query per product type; the legacy subscription isn't asked about.
+        assertEquals(setOf(SUBSCRIPTION to listOf(SUB_ID), ONE_TIME to listOf(IAP_ID)), s.edge.detailQueries.toSet())
+    }
+
+    @Test
+    fun `a withheld offer is left out, a product with nothing to sell is unavailable`() = runTest {
+        val s = setup { catalogue = listOf(subDetails(baseOffer)) }
+        val result = s.billing.offers() as OffersResult.Loaded
+        assertEquals(listOf(ProductOffer(sub, base, "€2.99", "P1M", false)), result.offers)
+        assertEquals(listOf(iap), result.unavailable)
+    }
+
+    @Test
+    fun `duplicate and unrequested details are never guessed from`() = runTest {
+        val s = setup {
+            catalogue = listOf(subDetails(baseOffer), subDetails(baseOffer), iapDetails)
+            detailsAnswers[ONE_TIME] = { PlayResult.OK to DetailsAnswer(listOf(iapDetails, iapDetails.copy(productId = "other"))) }
+        }
+        val result = s.billing.offers() as OffersResult.Loaded
+        assertEquals(listOf(ProductOffer(iap, null, "€9.99", null, false)), result.offers)
+        assertEquals(listOf(sub), result.unavailable)
+        // Two offers matching one configured offer are as ambiguous as two details.
+        s.edge.catalogue = listOf(subDetails(baseOffer, baseOffer.copy(offerToken = "other")), iapDetails)
+        assertEquals(listOf(sub), (s.billing.offers() as OffersResult.Loaded).unavailable)
+    }
+
+    @Test
+    fun `merchandising is unavailability, a malformed id is the app's defect`() = runTest {
+        val s = setup {
+            detailsAnswers[SUBSCRIPTION] = { PlayResult(Codes.ITEM_UNAVAILABLE) to DetailsAnswer(emptyList()) }
+            detailsAnswers[ONE_TIME] = {
+                PlayResult.OK to DetailsAnswer(emptyList(), listOf(Unfetched(IAP_ID, ONE_TIME, invalidIdFormat = true, status = 1)))
+            }
+        }
+        val result = s.billing.offers() as OffersResult.Loaded
+        assertEquals(emptyList(), result.offers)
+        assertEquals(listOf(sub, iap), result.unavailable)
+        val failure = result.failure
+        assertIs<BillingFailure.DeveloperError>(failure)
+        assertEquals(Codes.DEVELOPER_ERROR, failure.code)
+        assertEquals(1, s.hooks.bugs.size)
+    }
+
+    @Test
+    fun `one product type failing keeps the other's offers, both failing is a failure`() = runTest {
+        val s = setup { detailsAnswers[ONE_TIME] = { NET to DetailsAnswer(emptyList()) } }
+        val partial = s.billing.offers() as OffersResult.Loaded
+        assertEquals(listOf(sub), partial.offers.map { it.product }.distinct())
+        assertEquals(listOf(iap), partial.unavailable)
+        assertEquals(BillingFailure.Network, partial.failure)
+
+        s.edge.detailsAnswers[SUBSCRIPTION] = { BU to DetailsAnswer(emptyList()) }
+        assertEquals(OffersResult.Failed(BillingFailure.Unavailable), s.billing.offers())
+        assertTrue(s.hooks.bugs.isEmpty())
+    }
+
+    @Test
+    fun `a details query that never answers or throws fails the offers in time`() = runTest {
+        val s = setup { detailsAnswers[ONE_TIME] = { CompletableDeferred<Nothing>().await() } }
+        s.edge.detailsAnswers[SUBSCRIPTION] = { CompletableDeferred<Nothing>().await() }
+        val started = testScheduler.currentTime
+        assertEquals(OffersResult.Failed(BillingFailure.Timeout), s.billing.offers(timeoutMs = 1_000L))
+        assertEquals(1_000L, testScheduler.currentTime - started)
+
+        s.edge.detailsThrows = IllegalStateException("binder")
+        assertIs<BillingFailure.Internal>((s.billing.offers() as OffersResult.Failed).cause)
+    }
+
+    @Test
+    fun `offers wait for a connection, and cut the reconnect backoff short`() = runTest {
+        val s = setup(connect = false)
+        s.edge.lose(NET) // backing off for 2 s
+        runCurrent()
+        val offers = async { s.billing.offers() }
+        runCurrent()
+        assertEquals(2, s.edge.clients.size) // Demand reconnected at once
+        s.edge.up()
+        runCurrent()
+        assertIs<OffersResult.Loaded>(offers.await())
+    }
+
+    @Test
+    fun `BILLING_UNAVAILABLE from a details query counts for availability`() = runTest {
+        val s = setup { detailsAnswers[ONE_TIME] = { BU to DetailsAnswer(emptyList()) } }
+        s.billing.offers()
+        runCurrent()
+        assertTrue(s.stack.store.providerState.unavailable)
+    }
+
+    // ---- the purchase check ----
+
+    private fun view(
+        owned: List<OwnedPurchase> = emptyList(),
+        pending: List<PendingPayment> = emptyList(),
+    ) = EntitlementView(Entitlement.Free(FreeBasis.NoHistory), settled = true, historyKnown = true, owned = owned, pending = pending, source = Source.PLAY)
+
+    private fun report(v: EntitlementView, complete: Boolean = true, confirmed: List<String> = emptyList(), pending: List<String> = emptyList()) =
+        LookupReport(v, complete, if (complete) null else NET.toFailure(), confirmed, pending)
+
+    private fun ownedSub(autoRenewing: Boolean) = OwnedPurchase(listOf(SUB_ID), sub, 0L, autoRenewing, acknowledged = true)
+    private val renewingLegacy = OwnedPurchase(listOf("legacy.other"), null, 0L, autoRenewing = true, acknowledged = true)
+
+    @Test
+    fun `the purchase check, first match wins`() {
+        assertEquals(PurchaseCheck.CouldNotVerify(BillingFailure.Timeout), purchaseCheck(iap, null))
+        assertEquals(PurchaseCheck.CouldNotVerify(BillingFailure.Network), purchaseCheck(iap, report(view(), complete = false, confirmed = listOf(SUB_ID))))
+        val waiting = view(owned = listOf(ownedSub(true)), pending = listOf(PendingPayment(listOf(IAP_ID), iap)))
+        assertEquals(PurchaseCheck.PaymentPending, purchaseCheck(sub, report(waiting)))
+        assertEquals(PurchaseCheck.PaymentPending, purchaseCheck(sub, report(view(), pending = listOf(IAP_ID))))
+        // An unknown product's pending payment locks nothing.
+        assertEquals(PurchaseCheck.Clear, purchaseCheck(sub, report(view(pending = listOf(PendingPayment(listOf("x"), null))))))
+        val owner = view(owned = listOf(ownedSub(false)))
+        assertEquals(PurchaseCheck.AlreadyPro(owner), purchaseCheck(iap, report(owner)))
+        assertEquals(PurchaseCheck.AlreadyPro(owner), purchaseCheck(sub, report(owner)))
+        assertEquals(PurchaseCheck.AlreadyPro(view()), purchaseCheck(sub, report(view(), confirmed = listOf(SUB_ID))))
+        val legacyRenews = view(owned = listOf(renewingLegacy))
+        assertEquals(PurchaseCheck.RenewingSubscription, purchaseCheck(iap, report(legacyRenews)))
+        assertEquals(PurchaseCheck.Clear, purchaseCheck(sub, report(legacyRenews)))
+        assertEquals(PurchaseCheck.Clear, purchaseCheck(iap, report(view())))
+    }
+
+    @Test
+    fun `purchase status checks against a lookup that starts after the call`() = runTest {
+        val s = setup()
+        s.edge.answers[SUBSCRIPTION] = { PlayResult.OK to listOf(owned(SUB_ID)) }
+        val check = s.billing.purchaseStatus(iap)
+        assertIs<PurchaseCheck.AlreadyPro>(check)
+        assertTrue(check.view.entitlement.isPro)
+    }
+
+    @Test
+    fun `the already-owned restore, first match wins`() {
+        val reread: () -> EntitlementView = { error("a report's own view is the answer") }
+        val owner = view(owned = listOf(ownedSub(true)))
+        assertEquals(LaunchResult.AlreadyOwnedRestored(owner), alreadyOwnedResult(sub, report(owner, complete = false), reread))
+        assertEquals(LaunchResult.AlreadyOwnedRestored(view()), alreadyOwnedResult(sub, report(view(), complete = false, confirmed = listOf(SUB_ID)), reread))
+        // Owning the other product doesn't reconcile the one Play claimed.
+        assertEquals(LaunchResult.AlreadyOwnedUnreconciled(BillingFailure.OwnershipMismatch), alreadyOwnedResult(iap, report(owner), reread))
+        val waiting = view(pending = listOf(PendingPayment(listOf(IAP_ID), iap)))
+        assertEquals(LaunchResult.AlreadyOwnedPending, alreadyOwnedResult(iap, report(waiting), reread))
+        assertEquals(LaunchResult.AlreadyOwnedUnreconciled(BillingFailure.OwnershipMismatch), alreadyOwnedResult(sub, report(waiting), reread))
+        assertEquals(LaunchResult.AlreadyOwnedUnreconciled(BillingFailure.Network), alreadyOwnedResult(sub, report(view(), complete = false), reread))
+        assertEquals(LaunchResult.AlreadyOwnedUnreconciled(BillingFailure.Timeout), alreadyOwnedResult(sub, null) { view() })
+        assertEquals(LaunchResult.AlreadyOwnedRestored(owner), alreadyOwnedResult(sub, null) { owner })
+    }
+
+    // ---- launch ----
+
+    @Test
+    fun `a launch checks, arms the watch, then opens the sheet with the offer's token`() = runTest {
+        val s = setup()
+        val queriesBefore = s.edge.client.queries
+        val result = s.billing.launch(activity, sub, trial)
+        assertIs<LaunchResult.SheetShown>(result)
+        assertEquals(listOf<Pair<String, String?>>(SUB_ID to "token-trial"), s.edge.launched)
+        assertEquals(queriesBefore + 2, s.edge.client.queries) // the check's own lookup
+        assertEquals(listOf("watch", "launch"), s.edge.events)
+        assertEquals(BusyState.Idle, s.billing.busy.value)
+        // A one-time product launches without an offer token.
+        assertIs<LaunchResult.SheetShown>(s.billing.launch(activity, iap, null))
+        assertEquals<Pair<String, String?>>(IAP_ID to null, s.edge.launched.last())
+    }
+
+    @Test
+    fun `a launch the check blocks opens nothing`() = runTest {
+        val s = setup()
+        s.edge.answers[ONE_TIME] = { PlayResult.OK to listOf(pending(IAP_ID)) }
+        assertEquals(LaunchResult.Blocked(PurchaseCheck.PaymentPending), s.billing.launch(activity, sub, base))
+        s.edge.answers[ONE_TIME] = { NET to emptyList() }
+        assertEquals(LaunchResult.Blocked(PurchaseCheck.CouldNotVerify(BillingFailure.Network)), s.billing.launch(activity, sub, base))
+        assertTrue(s.edge.launched.isEmpty())
+        assertEquals(0, s.scheduler.launches)
+    }
+
+    @Test
+    fun `one launch at a time, and the caller leaving doesn't abort it`() = runTest {
+        val s = setup()
+        val details = CompletableDeferred<Unit>()
+        s.edge.detailsAnswers[SUBSCRIPTION] = { ids ->
+            details.await()
+            PlayResult.OK to DetailsAnswer(s.edge.catalogue.filter { it.productId in ids })
+        }
+        val caller = launch { s.billing.launch(activity, sub, base) }
+        runCurrent()
+        assertEquals(BusyState.Launching(sub), s.billing.busy.value)
+        assertEquals(LaunchResult.AlreadyBusy, s.billing.launch(activity, iap, null))
+        caller.cancel()
+        details.complete(Unit)
+        runCurrent()
+        assertEquals(listOf<Pair<String, String?>>(SUB_ID to "token-base"), s.edge.launched)
+        assertEquals(BusyState.Idle, s.billing.busy.value)
+    }
+
+    @Test
+    fun `a launch the app got wrong fails without asking Play, and is reported`() = runTest {
+        val s = setup()
+        val queries = s.edge.client.queries
+        val failures = listOf(
+            s.billing.launch(activity, sub, null),
+            s.billing.launch(activity, sub, Offer("other")),
+            s.billing.launch(activity, iap, base),
+            s.billing.launch(activity, ProProduct("unknown", ONE_TIME), null),
+        )
+        failures.forEach { assertIs<BillingFailure.DeveloperError>((it as LaunchResult.Failed).cause) }
+        assertIs<BillingFailure.DeveloperError>((s.billing.purchaseStatus(ProProduct("unknown", ONE_TIME)) as PurchaseCheck.CouldNotVerify).cause)
+        assertEquals(5, s.hooks.bugs.size)
+        assertEquals(queries, s.edge.client.queries)
+        assertEquals(BusyState.Idle, s.billing.busy.value)
+    }
+
+    @Test
+    fun `an offer Play withholds at launch is unavailable, nothing is guessed`() = runTest {
+        val s = setup { catalogue = listOf(subDetails(baseOffer), iapDetails) }
+        assertEquals(LaunchResult.Failed(BillingFailure.OfferUnavailable(sub, trial)), s.billing.launch(activity, sub, trial))
+        s.edge.catalogue = listOf(subDetails(baseOffer))
+        assertEquals(LaunchResult.Failed(BillingFailure.OfferUnavailable(iap, null)), s.billing.launch(activity, iap, null))
+        s.edge.launchAnswer = { PlayResult(Codes.ITEM_UNAVAILABLE) }
+        assertEquals(LaunchResult.Failed(BillingFailure.OfferUnavailable(sub, base)), s.billing.launch(activity, sub, base))
+        assertTrue(s.hooks.bugs.isEmpty())
+    }
+
+    @Test
+    fun `already owned at launch restores silently, and Play's echo of it adds nothing`() = runTest {
+        val s = setup()
+        s.edge.launchAnswer = {
+            // Bought on another device since the check.
+            s.edge.answers[ONE_TIME] = { PlayResult.OK to listOf(owned(IAP_ID)) }
+            PlayResult(Codes.ITEM_ALREADY_OWNED)
+        }
+        val busy = mutableListOf<BusyState>()
+        backgroundScope.launch { s.billing.busy.collect { busy += it } }
+        val outcomes = mutableListOf<PurchaseOutcome>()
+        backgroundScope.launch { s.billing.purchaseOutcomes.toList(outcomes) }
+        runCurrent()
+        val restored = s.billing.launch(activity, iap, null)
+        assertIs<LaunchResult.AlreadyOwnedRestored>(restored)
+        assertTrue(restored.view.entitlement.isPro)
+        runCurrent()
+        assertEquals(listOf(BusyState.Idle, BusyState.Launching(iap), BusyState.Restoring(iap), BusyState.Idle), busy)
+        assertEquals(emptyList<PurchaseOutcome>(), outcomes)
+        val queries = s.edge.client.queries
+        runCurrent()
+        assertEquals(queries, s.edge.client.queries) // no second, internal lookup for the echo
+    }
+
+    @Test
+    fun `already owned at launch that the restore doesn't find is a mismatch`() = runTest {
+        val s = setup()
+        s.edge.launchAnswer = { PlayResult(Codes.ITEM_ALREADY_OWNED) }
+        assertEquals(LaunchResult.AlreadyOwnedUnreconciled(BillingFailure.OwnershipMismatch), s.billing.launch(activity, iap, null))
+        s.edge.answers[ONE_TIME] = { PlayResult.OK to listOf(pending(IAP_ID)) }
+        // The check sees the pending payment first.
+        assertEquals(LaunchResult.Blocked(PurchaseCheck.PaymentPending), s.billing.launch(activity, iap, null))
+    }
+
+    @Test
+    fun `launch failures are classified, count for availability, and aren't repeated as outcomes`() = runTest {
+        val s = setup()
+        val outcomes = mutableListOf<PurchaseOutcome>()
+        backgroundScope.launch { s.billing.purchaseOutcomes.toList(outcomes) }
+        s.edge.launchAnswer = { BU }
+        assertEquals(LaunchResult.Failed(BillingFailure.Unavailable), s.billing.launch(activity, sub, base))
+        runCurrent()
+        assertTrue(s.stack.store.providerState.unavailable)
+        assertTrue(s.hooks.bugs.isEmpty())
+
+        s.edge.launchAnswer = { PlayResult(Codes.DEVELOPER_ERROR, "bad params") }
+        assertEquals(LaunchResult.Failed(BillingFailure.DeveloperError(Codes.DEVELOPER_ERROR, "bad params")), s.billing.launch(activity, sub, base))
+        assertEquals(1, s.hooks.bugs.size)
+        s.edge.launchAnswer = { PlayResult(Codes.USER_CANCELED) }
+        assertEquals(LaunchResult.Cancelled, s.billing.launch(activity, sub, base))
+        runCurrent()
+        assertEquals(emptyList<PurchaseOutcome>(), outcomes)
+    }
+
+    @Test
+    fun `a launch that throws or hangs fails and frees the slot`() = runTest {
+        val s = setup()
+        s.edge.launchThrows = IllegalStateException("activity gone")
+        assertIs<BillingFailure.Internal>((s.billing.launch(activity, sub, base) as LaunchResult.Failed).cause)
+        assertEquals(1, s.hooks.bugs.size)
+        assertTrue("activity gone" !in s.hooks.reported())
+
+        s.edge.launchThrows = null
+        s.edge.detailsAnswers[SUBSCRIPTION] = { CompletableDeferred<Nothing>().await() }
+        val started = testScheduler.currentTime
+        assertEquals(LaunchResult.Failed(BillingFailure.Timeout), s.billing.launch(activity, sub, base))
+        assertTrue(testScheduler.currentTime - started >= PlayTimings().launchMs)
+        assertEquals(BusyState.Idle, s.billing.busy.value)
+    }
+
+    @Test
+    fun `a launch watch that can't be armed doesn't hold back the purchase`() = runTest {
+        val s = setup()
+        s.scheduler.fail = IllegalStateException("WorkManager not initialized")
+        assertIs<LaunchResult.SheetShown>(s.billing.launch(activity, sub, base))
+    }
+
+    // ---- outcomes ----
+
+    @Test
+    fun `an outcome names the launch whose sheet it ended, once`() = runTest {
+        val s = setup()
+        val shown = s.billing.launch(activity, sub, base) as LaunchResult.SheetShown
+        s.edge.purchasesUpdated(PlayResult(Codes.USER_CANCELED))
+        s.edge.purchasesUpdated(PlayResult(Codes.USER_CANCELED))
+        runCurrent()
+        val outcomes = s.billing.purchaseOutcomes
+        assertEquals(PurchaseOutcome(shown.launchId, PurchaseOutcome.Kind.Cancelled), outcomes.first())
+        assertEquals(PurchaseOutcome(null, PurchaseOutcome.Kind.Cancelled), outcomes.first())
+
+        val next = s.billing.launch(activity, sub, trial) as LaunchResult.SheetShown
+        assertTrue(next.launchId > shown.launchId)
+        s.edge.purchasesUpdated(PlayResult(Codes.ITEM_UNAVAILABLE))
+        s.edge.purchasesUpdated(PlayResult(Codes.ITEM_ALREADY_OWNED))
+        runCurrent()
+        assertEquals(PurchaseOutcome(next.launchId, PurchaseOutcome.Kind.Failed(BillingFailure.OfferUnavailable(sub, trial))), outcomes.first())
+        assertEquals(PurchaseOutcome(null, PurchaseOutcome.Kind.AlreadyOwned), outcomes.first())
+    }
+
+    @Test
+    fun `the sheet's purchase ends it`() = runTest {
+        val s = setup()
+        s.billing.launch(activity, sub, base)
+        s.edge.purchase(owned(SUB_ID, acknowledged = true))
+        s.edge.purchasesUpdated(PlayResult(Codes.ERROR))
+        runCurrent()
+        assertEquals(PurchaseOutcome(null, PurchaseOutcome.Kind.Failed(BillingFailure.Internal(Codes.ERROR, ""))), s.billing.purchaseOutcomes.first())
+    }
+
+    @Test
+    fun `the reducer drops only the echo of the failure a launch returned`(): Unit = with(Harness()) {
+        ready()
+        val failedLaunch = SheetLaunch(1L, iap, null)
+        feed(PlayInput.LaunchReturned(failedLaunch, NET, state.seq, state.connId))
+        feed(PlayInput.PurchasesUpdated(NET, emptyList())) // the echo
+        feed(PlayInput.PurchasesUpdated(NET, emptyList()))
+        val shown = SheetLaunch(2L, sub, base)
+        feed(PlayInput.LaunchReturned(shown, PlayResult.OK, state.seq, state.connId))
+        feed(PlayInput.PurchasesUpdated(PlayResult(Codes.USER_CANCELED), emptyList()))
+        assertEquals(
+            listOf(PlayEffect.PurchaseFlowResult(NET, null), PlayEffect.PurchaseFlowResult(PlayResult(Codes.USER_CANCELED), shown)),
+            all<PlayEffect.PurchaseFlowResult>(),
+        )
+    }
+
+    @Test
+    fun `outside the main process the purchase flow does nothing`() = runTest {
+        val hooks = TestHooks()
+        val inert = InertPlayBilling(InertEntitlements(Source.PLAY, hooks))
+        assertEquals(OffersResult.Failed(BillingFailure.Unavailable), inert.offers())
+        assertEquals(PurchaseCheck.CouldNotVerify(BillingFailure.Unavailable), inert.purchaseStatus(iap))
+        assertEquals(LaunchResult.Failed(BillingFailure.Unavailable), inert.launch(activity, iap, null))
+        assertEquals(BusyState.Idle, inert.busy.value)
+        assertEquals(emptyList(), inert.purchaseOutcomes.toList())
+        assertEquals(1, hooks.logs.size)
+    }
+}

@@ -1,0 +1,98 @@
+package eu.darken.entitlement.play
+
+import eu.darken.entitlement.EntitlementView
+import eu.darken.entitlement.Offer
+import eu.darken.entitlement.ProProduct
+
+/** Whether buying a product now is safe, from a fresh, complete lookup. */
+sealed interface PurchaseCheck {
+    data object Clear : PurchaseCheck
+
+    /** A known Pro product is owned in the current answer. */
+    data class AlreadyPro(val view: EntitlementView) : PurchaseCheck
+
+    /** The target is the one-time purchase and a subscription, known or not, still renews: buying it bills twice. */
+    data object RenewingSubscription : PurchaseCheck
+
+    /** Play is still processing a payment for a Pro product; it refuses to sell another meanwhile. */
+    data object PaymentPending : PurchaseCheck
+
+    /** No complete answer in time: nothing is sold on a guess. */
+    data class CouldNotVerify(val cause: BillingFailure) : PurchaseCheck
+}
+
+sealed interface OffersResult {
+    /**
+     * [unavailable]: configured products with nothing to offer here (pulled, not in this region, no eligible offer, or
+     * not asked about because their product type failed). [failure]: why a product type failed, if one did.
+     */
+    data class Loaded(
+        val offers: List<ProductOffer>,
+        val unavailable: List<ProProduct>,
+        val failure: BillingFailure? = null,
+    ) : OffersResult
+
+    /** Play couldn't be asked about any product type. */
+    data class Failed(val cause: BillingFailure) : OffersResult
+}
+
+/** Something the upgrade screen can sell, as Play prices it for this user. */
+data class ProductOffer(
+    val product: ProProduct,
+    /** The subscription offer; null for a one-time product. */
+    val offer: Offer?,
+    /** Play's formatted price; for a subscription, the recurring one (after any trial or intro phase). */
+    val formattedPrice: String,
+    /** ISO 8601 period of [formattedPrice] ("P1M"); null for a one-time product. */
+    val billingPeriod: String?,
+    /** The offer starts with a free phase. */
+    val freeTrial: Boolean,
+)
+
+sealed interface LaunchResult {
+    /** The sheet is open. How it ends arrives through the views and [PlayBilling.purchaseOutcomes], with [launchId]. */
+    data class SheetShown(val launchId: Long) : LaunchResult
+
+    /** Another launch is in flight ([PlayBilling.busy]). */
+    data object AlreadyBusy : LaunchResult
+
+    /** The check inside the launch said no. */
+    data class Blocked(val check: PurchaseCheck) : LaunchResult
+
+    /** Play said the product is already owned, and a silent restore found it. */
+    data class AlreadyOwnedRestored(val view: EntitlementView) : LaunchResult
+
+    /** Play said already owned because it is still processing a payment for it. */
+    data object AlreadyOwnedPending : LaunchResult
+
+    /** Play said already owned, and the silent restore didn't find it: [cause] says why. */
+    data class AlreadyOwnedUnreconciled(val cause: BillingFailure) : LaunchResult
+
+    /** Play cancelled the launch before showing the sheet. Nothing to tell the user. */
+    data object Cancelled : LaunchResult
+
+    data class Failed(val cause: BillingFailure) : LaunchResult
+}
+
+/** How a sheet ended without a purchase. [launchId]: the launch it belongs to, null when not known. */
+data class PurchaseOutcome(val launchId: Long?, val kind: Kind) {
+    sealed interface Kind {
+        data object Cancelled : Kind
+
+        /** Play said the product is already owned; a silent lookup is reconciling it. */
+        data object AlreadyOwned : Kind
+
+        data class Failed(val cause: BillingFailure) : Kind
+    }
+}
+
+/** What the purchase flow is doing, process-wide: every screen pauses its purchase actions while it isn't [Idle]. */
+sealed interface BusyState {
+    data object Idle : BusyState
+
+    /** A launch for [product] is checking Play or opening the sheet. */
+    data class Launching(val product: ProProduct) : BusyState
+
+    /** Play said [product] is already owned; the launch is restoring it silently before it returns. */
+    data class Restoring(val product: ProProduct) : BusyState
+}

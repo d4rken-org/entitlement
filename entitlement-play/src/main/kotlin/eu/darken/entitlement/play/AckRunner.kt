@@ -9,8 +9,6 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.flow.filterNotNull
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
@@ -156,11 +154,7 @@ internal class AckRunner(
 
     private suspend fun attempt(purchase: Purchase, startSeq: Long): Result {
         val call = withTimeoutOrNull(timings.ackAttemptMs) {
-            val connection = live.current.value ?: run {
-                inbox.post(PlayInput.Demand) // cut a reconnect backoff short: someone needs billing now
-                live.current.filterNotNull().first()
-            }
-            call(connection, purchase.token)
+            call(live.await(inbox), purchase.token)
         }
         return when (call) {
             null -> {
@@ -236,11 +230,5 @@ internal class AckRunner(
             redrivePending.set(false)
             inbox.post(PlayInput.AckRedrive)
         }
-    }
-
-    private companion object {
-        /** The cause's class and stack, not its message or cause chain: those come from code outside the library. */
-        fun sanitized(what: String, e: Exception) =
-            IllegalStateException("$what: ${e::class.java.name}").apply { stackTrace = e.stackTrace }
     }
 }

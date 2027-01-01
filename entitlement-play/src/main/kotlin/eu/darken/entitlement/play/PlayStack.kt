@@ -27,6 +27,8 @@ internal class PlayStack(
     private val clock: () -> Long,
     hooks: EntitlementHooks,
     private val scheduler: AckScheduler,
+    /** Where launchBillingFlow runs: the main thread in production. */
+    main: CoroutineContext,
     timings: PlayTimings = PlayTimings(),
     hydrationRetriesMs: List<Long> = listOf(5_000L, 30_000L, 120_000L),
     dispatcher: CoroutineContext = Dispatchers.Default,
@@ -43,6 +45,7 @@ internal class PlayStack(
     private val acks = AckRunner(ownScope, inbox, live, scheduler, diagnostics, timings)
 
     val store: EntitlementStore<PlayState>
+    val purchases: PurchaseFlow
 
     init {
         // Without products every purchase is unknown, and the first complete lookup would end every payer's grace.
@@ -60,6 +63,7 @@ internal class PlayStack(
             dispatcher = dispatcher,
         )
         inbox.post = store::post
+        purchases = PurchaseFlow(ownScope, config, store, inbox, live, scheduler, diagnostics, timings, main)
     }
 
     fun start() {

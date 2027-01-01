@@ -1,5 +1,6 @@
 package eu.darken.entitlement.play
 
+import android.app.Activity
 import eu.darken.entitlement.EntitlementConfig
 import eu.darken.entitlement.EntitlementHooks
 import eu.darken.entitlement.ProductType
@@ -29,6 +30,20 @@ internal class FakePort(private val scope: CoroutineScope) : BillingClientPort {
     val queryThrows = mutableMapOf<ProductType, Exception>()
     var ackAnswer: suspend () -> PlayResult = { PlayResult.OK }
     var ackThrows: Exception? = null
+
+    /** What Play knows about products; details queries answer from it unless [detailsAnswers] has the type. */
+    var catalogue: List<Details> = emptyList()
+    val detailsAnswers = mutableMapOf<ProductType, suspend (List<String>) -> Pair<PlayResult, DetailsAnswer>>()
+    var detailsThrows: Exception? = null
+
+    /** Every details query: its type and the ids asked for. */
+    val detailQueries = mutableListOf<Pair<ProductType, List<String>>>()
+
+    var launchAnswer: () -> PlayResult = { PlayResult.OK }
+    var launchThrows: Exception? = null
+
+    /** Every launchBillingFlow call: the product and offer token. */
+    val launched = mutableListOf<Pair<String, String?>>()
 
     /** Every acknowledgement call, by token, in order. */
     val acked = mutableListOf<String>()
@@ -87,6 +102,31 @@ internal class FakePort(private val scope: CoroutineScope) : BillingClientPort {
             scope.launch { onResult(ackAnswer()) }
         }
 
+        override fun queryProductDetails(
+            type: ProductType,
+            productIds: List<String>,
+            onResult: (PlayResult, DetailsAnswer) -> Unit,
+        ) {
+            detailQueries += type to productIds
+            detailsThrows?.let { throw it }
+            val answer = detailsAnswers[type]
+                ?: { ids -> PlayResult.OK to DetailsAnswer(catalogue.filter { it.type == type && it.productId in ids }) }
+            scope.launch {
+                val (result, details) = answer(productIds)
+                onResult(result, details)
+            }
+        }
+
+        /** Like PBL 8.3: a failure it returns also reaches the purchases listener, posted to the main looper. */
+        override fun launchBillingFlow(activity: Activity, details: Details, offerToken: String?): PlayResult {
+            launched += details.productId to offerToken
+            events += "launch"
+            launchThrows?.let { throw it }
+            val result = launchAnswer()
+            if (result.outcome != eu.darken.entitlement.core.Outcome.OK) scope.launch { listener(result, emptyList()) }
+            return result
+        }
+
         /** Fires a pending query callback, synchronously, as Play's thread would. */
         fun answer(type: ProductType, vararg purchases: Purchase, result: PlayResult = PlayResult.OK) {
             pending.remove(type)!!.invoke(result, purchases.toList())
@@ -126,6 +166,7 @@ internal class FakeScheduler(var events: MutableList<String> = mutableListOf()) 
 
     override suspend fun armLaunchWatch() {
         launches++
+        events += "watch"
         behave()
     }
 
@@ -162,7 +203,7 @@ internal fun playStack(
     dispatcher: CoroutineContext,
     scheduler: AckScheduler = FakeScheduler(),
     timings: PlayTimings = PlayTimings(),
-) = PlayStack(scope, config, port, storage, clock, hooks, scheduler, timings, dispatcher = dispatcher)
+) = PlayStack(scope, config, port, storage, clock, hooks, scheduler, main = dispatcher, timings = timings, dispatcher = dispatcher)
 
 /** The store alone, for tests that don't look at acknowledgements. */
 internal fun playStore(
