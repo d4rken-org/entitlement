@@ -13,7 +13,6 @@ class FakeProGate(decision: ProDecision) : ProGate {
     @Volatile
     var decision: ProDecision = decision
 
-
     override suspend fun decide(): ProDecision = decision
 }
 

@@ -3,12 +3,18 @@ package eu.darken.entitlement.play
 import androidx.work.ListenableWorker
 import androidx.work.workDataOf
 import eu.darken.entitlement.Entitlement
+import eu.darken.entitlement.EntitlementView
+import eu.darken.entitlement.OwnedPurchase
+import eu.darken.entitlement.PendingPayment
+import eu.darken.entitlement.ProBasis
 import eu.darken.entitlement.FreeBasis
 import eu.darken.entitlement.ProDecision
 import eu.darken.entitlement.ProductType.ONE_TIME
 import eu.darken.entitlement.ProductType.SUBSCRIPTION
 import eu.darken.entitlement.Source
+import eu.darken.entitlement.core.ForegroundSource
 import eu.darken.entitlement.core.InertEntitlements
+import eu.darken.entitlement.core.LookupReport
 import eu.darken.entitlement.core.Outcome
 import eu.darken.entitlement.core.ProviderFailure
 import kotlinx.coroutines.CompletableDeferred
@@ -21,6 +27,8 @@ import kotlin.coroutines.EmptyCoroutineContext
 import kotlin.test.Test
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
@@ -114,6 +122,7 @@ class PlayBillingTest {
         val result = billing.restore(timeoutMs = 1_000L)
         assertIs<RestoreResult.Inconclusive>(result)
         assertEquals(BillingFailure.Timeout, result.cause)
+        assertEquals(billing.snapshot(), result.view)
     }
 
     @Test
@@ -178,15 +187,98 @@ class PlayBillingTest {
         assertIs<ProDecision.Unresolved>(inert.decide())
         assertEquals(BillingFailure.Unavailable, (inert.restore() as RestoreResult.Inconclusive).cause)
         assertEquals(AckSweepResult.RETRY, inert.ensureAllAcknowledged())
+        inert.revalidate()
         assertEquals(1, hooks.logs.size)
+    }
+
+    @Test
+    fun `an inert instance warns on its first use, whichever it is`() = runTest {
+        val viaDiagnostics = TestHooks()
+        assertContains(InertPlayBilling(InertEntitlements(Source.PLAY, viaDiagnostics)).diagnostics(), "inert")
+        assertEquals(1, viaDiagnostics.logs.size)
+
+        val viaWorker = TestHooks()
+        val worker = InertPlayBilling(InertEntitlements(Source.PLAY, viaWorker))
+        assertEquals(ListenableWorker.Result.failure(), worker.runAckWork(workDataOf(AckWork.KEY_EXPIRES_AT to 1L), 0))
+        assertEquals(1, viaWorker.logs.size)
+        worker.diagnostics()
+        assertEquals(1, viaWorker.logs.size)
+    }
+
+    @Test
+    fun `the factory registers the foreground re-check on a started store`() = runTest {
+        val edge = FakePort(backgroundScope)
+        var onForeground: (() -> Unit)? = null
+        val billing = playBilling(true, TestHooks(), CONFIG, ForegroundSource { onForeground = it }) {
+            playStack(backgroundScope, CONFIG, edge, FakeStorage(), { now }, TestHooks(), EmptyCoroutineContext) to { null }
+        }
+        runCurrent()
+        edge.up()
+        runCurrent() // the start's own lookup
+        val before = edge.client.queries
+        onForeground!!.invoke()
+        runCurrent()
+        assertTrue(edge.client.queries > before)
+        assertIs<PlayBillingImpl>(billing)
+    }
+
+    @Test
+    fun `the factory builds nothing outside the main process or for a config without products`() {
+        var built = false
+        var registered = false
+        val foreground = ForegroundSource { registered = true }
+        val build: () -> Pair<PlayStack, suspend () -> Long?> = { built = true; error("must not build") }
+        assertIs<InertPlayBilling>(playBilling(false, TestHooks(), CONFIG, foreground, build))
+        assertFailsWith<IllegalArgumentException> { playBilling(true, TestHooks(), CONFIG.copy(products = emptyList()), foreground, build) }
+        assertFalse(built)
+        assertFalse(registered)
+    }
+
+    @Test
+    fun `restore maps the report and the view it carries, first match wins`() {
+        val sub = CONFIG.products.first { it.id == SUB_ID }
+        val iap = CONFIG.products.first { it.id == IAP_ID }
+        fun view(owned: List<OwnedPurchase> = emptyList(), pending: List<PendingPayment> = emptyList(), pro: Boolean = false) =
+            EntitlementView(
+                entitlement = if (pro) Entitlement.Pro(ProBasis.Grace(now + DAY)) else Entitlement.Free(FreeBasis.NoHistory),
+                settled = true, historyKnown = true, owned = owned, pending = pending, source = Source.PLAY,
+            )
+        val known = OwnedPurchase(listOf(SUB_ID), sub, 0L, autoRenewing = true, acknowledged = true)
+        val unknown = OwnedPurchase(listOf("legacy"), null, 0L, autoRenewing = false, acknowledged = true)
+        val net = PlayResult(Codes.NETWORK_ERROR).toFailure()
+        val reread: () -> EntitlementView = { error("a report's own view is the answer") }
+        fun report(v: EntitlementView, complete: Boolean, confirmed: List<String> = emptyList(), pending: List<String> = emptyList()) =
+            LookupReport(v, complete, if (complete) null else net, confirmed, pending)
+
+        val v0 = view()
+        assertEquals(RestoreResult.Restored(v0), restoreResult(report(v0, false, confirmed = listOf(SUB_ID)), reread))
+        val owned = view(owned = listOf(known))
+        assertEquals(RestoreResult.Restored(owned), restoreResult(report(owned, false), reread))
+        val legacyOnly = view(owned = listOf(unknown))
+        assertEquals(RestoreResult.NothingFound(legacyOnly), restoreResult(report(legacyOnly, true), reread))
+        assertEquals(RestoreResult.PaymentPending(v0), restoreResult(report(v0, false, pending = listOf(IAP_ID)), reread))
+        val waiting = view(pending = listOf(PendingPayment(listOf(IAP_ID), iap)))
+        assertEquals(RestoreResult.PaymentPending(waiting), restoreResult(report(waiting, true), reread))
+        val unknownWaiting = view(pending = listOf(PendingPayment(listOf("legacy"), null)))
+        assertEquals(RestoreResult.NothingFound(unknownWaiting), restoreResult(report(unknownWaiting, true), reread))
+        assertEquals(RestoreResult.Restored(v0), restoreResult(report(v0, true, listOf(SUB_ID), listOf(IAP_ID)), reread))
+        assertEquals(RestoreResult.Inconclusive(v0, BillingFailure.Internal(Codes.ERROR, "")), restoreResult(LookupReport(v0, false, null), reread))
+
+        // No report: the caller's time ran out. The gates' view decides what it can; grace alone is no purchase.
+        val grace = view(pro = true)
+        assertEquals(RestoreResult.Inconclusive(grace, BillingFailure.Timeout), restoreResult(null) { grace })
+        assertEquals(RestoreResult.Restored(owned), restoreResult(null) { owned })
+        assertEquals(RestoreResult.PaymentPending(waiting), restoreResult(null) { waiting })
     }
 
     @Test
     fun `a second create returns the first instance`() {
         val once = OncePerProcess<Any>()
+        var firsts = 0
         var repeats = 0
-        val first = once.get({ repeats++ }) { Any() }
-        assertSame(first, once.get({ repeats++ }) { error("created twice") })
+        val first = once.get({ firsts++ }, { repeats++ }) { Any() }
+        assertSame(first, once.get({ firsts++ }, { repeats++ }) { error("created twice") })
+        assertEquals(1, firsts)
         assertEquals(1, repeats)
     }
 }

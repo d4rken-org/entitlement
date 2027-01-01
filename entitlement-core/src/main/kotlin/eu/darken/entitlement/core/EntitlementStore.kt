@@ -229,8 +229,8 @@ class EntitlementStore<S>(
 
     /**
      * Explicit restore / pre-purchase check: answered from the state right after a lookup that started after the call.
-     * Null after [timeoutMs]: the caller shows "couldn't check" from [snapshot]; the lookup still commits when the
-     * provider answers, and the request is withdrawn so it doesn't start another one.
+     * Null after [timeoutMs]: the caller works from [snapshot]; the lookup still commits when the provider answers,
+     * and the request is withdrawn so it doesn't start another one.
      */
     suspend fun refresh(timeoutMs: Long = 15_000L): LookupReport? = request(timeoutMs) { Input.RefreshRequested(it) }
 

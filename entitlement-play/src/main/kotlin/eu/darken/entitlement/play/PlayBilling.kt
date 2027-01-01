@@ -14,7 +14,9 @@ import eu.darken.entitlement.ProDisplay
 import eu.darken.entitlement.ProGate
 import eu.darken.entitlement.Source
 import eu.darken.entitlement.android.MainProcess
+import eu.darken.entitlement.android.ProcessCheck
 import eu.darken.entitlement.android.ProcessForeground
+import eu.darken.entitlement.core.ForegroundSource
 import eu.darken.entitlement.core.InertEntitlements
 import eu.darken.entitlement.core.LookupReport
 import eu.darken.entitlement.core.Outcome
@@ -23,7 +25,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.withTimeoutOrNull
 
-/** The Play flavor: display and decisions, plus what the upgrade screen and the app's ack worker need. */
+/** The Play flavor: display and decisions, plus Restore and the acknowledgement worker's entry points. */
 interface PlayBilling : ProDisplay, ProGate {
     /** The upgrade screen opened: re-check Play, joining a check already running. */
     fun revalidate()
@@ -34,49 +36,71 @@ interface PlayBilling : ProDisplay, ProGate {
     /** COMPLETE only once every unacknowledged purchase of a fresh lookup was acknowledged. */
     suspend fun ensureAllAcknowledged(): AckSweepResult
 
-    /**
-     * The app's `PurchaseAckWorker.doWork()`: `= billing.runAckWork(inputData, runAttemptCount)`. Reads the work's
-     * input keys, applies its deadline or periodic mode and attempt cap, and returns WorkManager's result.
-     */
+    /** One run of the acknowledgement worker: its input keys, deadline or periodic mode and attempt cap. */
     suspend fun runAckWork(inputData: Data, runAttemptCount: Int): ListenableWorker.Result
 
-    /** One line for the debug-log header. Reads no Play state that needs a connection. */
+    /** One line on the last published state. Reads nothing that needs a connection. */
     suspend fun diagnostics(): String
 
     companion object {
         private val process = OncePerProcess<PlayBilling>()
 
         /**
-         * Call once, from the app's DI graph; a second call returns the first instance. In the main process the store
-         * starts at once; in any other process this is an inert instance ([InertEntitlements]). [ackWorker] is the
-         * app's `PurchaseAckWorker`: WorkManager stores its class name with every request.
+         * Call once; a second call returns the first instance. [appScope] must live as long as the process. In the
+         * main process the store starts at once; in any other one this is an inert instance ([InertEntitlements]).
+         * [ackWorker] is the worker class that calls [runAckWork]; WorkManager stores its name with every request.
          */
         fun create(
             context: Context,
-            scope: CoroutineScope,
+            appScope: CoroutineScope,
             config: EntitlementConfig,
             hooks: EntitlementHooks,
             storage: StorageOptions = StorageOptions(),
             ackWorker: Class<out ListenableWorker>,
-        ): PlayBilling = process.get(
-            onRepeat = { Diagnostics(hooks).log(LogPriority.WARN) { "PlayBilling.create called again; returning the first instance" } },
-        ) {
+        ): PlayBilling {
             val app = context.applicationContext
-            if (!MainProcess.isMain(app)) return@get InertPlayBilling(InertEntitlements(Source.PLAY, hooks))
-            val clock: () -> Long = System::currentTimeMillis
-            val records = RecordDataStores.open(app, storage, hooks, clock)
-            // Resolved at the first enqueue, not here: see PlayStack's afterAppStart.
-            val scheduler = WorkManagerAckScheduler(WorkManagerEnqueuer { WorkManager.getInstance(app) }, ackWorker, app.packageName, clock)
-            val main = Handler(Looper.getMainLooper())
-            val stack = PlayStack(
-                scope, config, PlayBillingClientPort(app), records, clock, hooks, scheduler,
-                afterAppStart = { main.post(it) },
-            )
-            stack.start()
-            ProcessForeground().register(stack.store::revalidate)
-            PlayBillingImpl(stack, records::recoveredAt)
+            val check = MainProcess.check(app)
+            val diagnostics = Diagnostics(hooks)
+            return process.get(
+                onFirst = {
+                    if (check == ProcessCheck.UNKNOWN) {
+                        diagnostics.log(LogPriority.WARN) { "process name unknown; treating this as the main process" }
+                    }
+                },
+                onRepeat = { diagnostics.log(LogPriority.WARN) { "PlayBilling.create called again; returning the first instance" } },
+            ) {
+                playBilling(check != ProcessCheck.SECONDARY, hooks, config, ProcessForeground()) {
+                    val clock: () -> Long = System::currentTimeMillis
+                    val records = RecordDataStores.open(app, storage, hooks, clock)
+                    // The supplier runs at the first enqueue, not here: see PlayStack's afterAppStart.
+                    val scheduler =
+                        WorkManagerAckScheduler(WorkManagerEnqueuer { WorkManager.getInstance(app) }, ackWorker, app.packageName, clock)
+                    val main = Handler(Looper.getMainLooper())
+                    val stack = PlayStack(
+                        appScope, config, PlayBillingClientPort(app), records, clock, hooks, scheduler,
+                        afterAppStart = { main.post(it) },
+                    )
+                    stack to records::recoveredAt
+                }
+            }
         }
     }
+}
+
+/** Process selection, then validation, then construction: nothing opens or starts for a config that can't work. */
+internal fun playBilling(
+    isMain: Boolean,
+    hooks: EntitlementHooks,
+    config: EntitlementConfig,
+    foreground: ForegroundSource,
+    build: () -> Pair<PlayStack, suspend () -> Long?>,
+): PlayBilling {
+    if (!isMain) return InertPlayBilling(InertEntitlements(Source.PLAY, hooks))
+    require(config.products.isNotEmpty()) { "The Play flavor needs the products that grant Pro" }
+    val (stack, recoveredAt) = build()
+    stack.start()
+    foreground.register(stack.store::revalidate)
+    return PlayBillingImpl(stack, recoveredAt)
 }
 
 /** Every case carries the view from the same commit the gates read. */
@@ -112,7 +136,10 @@ sealed interface BillingFailure {
     /** A request Play rejects as malformed or unsupported; [debugMessage] is Play's text. */
     data class DeveloperError(val code: Int, val debugMessage: String) : BillingFailure
 
-    /** Any other Play error, codes newer than the library included; [debugMessage] is Play's text. */
+    /**
+     * Any other Play error, codes newer than the library included. [debugMessage] is Play's text, or the library's
+     * note naming the call when the call itself threw, or empty.
+     */
     data class Internal(val code: Int, val debugMessage: String) : BillingFailure
 }
 
@@ -129,15 +156,16 @@ internal fun ProviderFailure?.toBillingFailure(): BillingFailure = when {
 }
 
 /**
- * First match wins, so a purchase found next to a failed half is restored. [report] null: the caller's time ran out,
- * [now] is what the gates show meanwhile.
+ * First match wins, so a purchase found next to a failed half is restored, and one still owned in the current answer
+ * when the caller's time ran out ([report] null, [now] the gates' view meanwhile) too. Grace alone is no purchase.
  */
 internal fun restoreResult(report: LookupReport?, now: () -> EntitlementView): RestoreResult {
-    if (report == null) return RestoreResult.Inconclusive(now(), BillingFailure.Timeout)
-    val v = report.view
+    val v = report?.view ?: now()
     return when {
-        report.confirmedProducts.isNotEmpty() || v.owned.any { it.product != null } -> RestoreResult.Restored(v)
-        report.pendingProducts.isNotEmpty() || v.pending.any { it.product != null } -> RestoreResult.PaymentPending(v)
+        report?.confirmedProducts.orEmpty().isNotEmpty() || v.owned.any { it.product != null } -> RestoreResult.Restored(v)
+        report?.pendingProducts.orEmpty().isNotEmpty() || v.pending.any { it.product != null } ->
+            RestoreResult.PaymentPending(v)
+        report == null -> RestoreResult.Inconclusive(v, BillingFailure.Timeout)
         report.isComplete -> RestoreResult.NothingFound(v)
         else -> RestoreResult.Inconclusive(v, report.failure.toBillingFailure())
     }
@@ -159,8 +187,9 @@ internal class PlayBillingImpl(
         stack.runAckWork(inputData, runAttemptCount)
 
     override suspend fun diagnostics(): String {
-        val v = stack.store.snapshot()
-        // Bounded: a stuck file mustn't hold up the log header.
+        // The publication, not snapshot(): deriving afresh can ask for a re-check, and with it a connection.
+        val v = stack.store.views.value
+        // Bounded: a stuck file mustn't hold up the caller.
         val recovered = try {
             withTimeoutOrNull(DIAGNOSTICS_READ_MS) { Read(recoveredAt()) }?.let { it.at?.toString() ?: "never" } ?: "unknown"
         } catch (e: CancellationException) {
@@ -189,22 +218,27 @@ internal class InertPlayBilling(private val inert: InertEntitlements) : PlayBill
     override suspend fun ensureAllAcknowledged(): AckSweepResult = AckSweepResult.RETRY.also { inert.warnOnce() }
 
     /** Retries until the work's deadline; the main process's own work does the acknowledging. */
-    override suspend fun runAckWork(inputData: Data, runAttemptCount: Int): ListenableWorker.Result =
-        AckWork.run(inputData, runAttemptCount, System::currentTimeMillis) { ensureAllAcknowledged() }
+    override suspend fun runAckWork(inputData: Data, runAttemptCount: Int): ListenableWorker.Result {
+        inert.warnOnce()
+        return AckWork.run(inputData, runAttemptCount, System::currentTimeMillis) { AckSweepResult.RETRY }
+    }
 
-    override suspend fun diagnostics(): String = "PlayBilling(inert: not the app's main process)"
+    override suspend fun diagnostics(): String = "PlayBilling(inert: not the app's main process)".also { inert.warnOnce() }
 }
 
-/** The first [get] creates; later ones return it and call onRepeat. */
+/** The first [get] creates; later ones return it. Both callbacks run outside the monitor. */
 internal class OncePerProcess<T : Any> {
     private var instance: T? = null
 
-    @Synchronized
-    fun get(onRepeat: () -> Unit, create: () -> T): T {
-        instance?.let {
-            onRepeat()
-            return it
+    fun get(onFirst: () -> Unit = {}, onRepeat: () -> Unit, create: () -> T): T {
+        var created = false
+        val result = synchronized(this) {
+            instance ?: create().also {
+                instance = it
+                created = true
+            }
         }
-        return create().also { instance = it }
+        if (created) onFirst() else onRepeat()
+        return result
     }
 }

@@ -24,14 +24,20 @@ import kotlin.test.assertTrue
 class AndroidModuleTest {
     @Test
     fun `the main process is the one with the app's process name`() {
-        assertTrue(MainProcess.isMain("eu.darken.app") { "eu.darken.app" })
-        assertFalse(MainProcess.isMain("eu.darken.app") { "eu.darken.app:isolated" })
+        assertEquals(ProcessCheck.MAIN, MainProcess.check(APP, listOf { APP }))
+        assertEquals(ProcessCheck.SECONDARY, MainProcess.check(APP, listOf { "$APP:isolated" }))
     }
 
     @Test
-    fun `a process whose name can't be found counts as the main one`() {
-        assertTrue(MainProcess.isMain("eu.darken.app") { null })
-        assertTrue(MainProcess.isMain("eu.darken.app") { throw SecurityException("no access") })
+    fun `a source that throws or answers blank is skipped for the next one`() {
+        assertEquals(ProcessCheck.SECONDARY, MainProcess.check(APP, listOf({ throw SecurityException("no access") }, { "$APP:isolated" })))
+        assertEquals(ProcessCheck.MAIN, MainProcess.check(APP, listOf({ " " }, { null }, { APP })))
+    }
+
+    @Test
+    fun `a process no source can name is unknown`() {
+        assertEquals(ProcessCheck.UNKNOWN, MainProcess.check(APP, listOf({ null }, { throw IllegalStateException() })))
+        assertEquals(ProcessCheck.UNKNOWN, MainProcess.check(APP, emptyList()))
     }
 
     @Test
@@ -64,6 +70,8 @@ class AndroidModuleTest {
     }
 
     private companion object {
+        const val APP = "eu.darken.app"
+
         val VIEW = EntitlementView(
             entitlement = Entitlement.Pro(ProBasis.Unlocked),
             settled = true,

@@ -5,36 +5,68 @@ import android.app.Application
 import android.content.Context
 import android.os.Build
 import android.os.Process
+import java.io.File
 
-/** Whether this is the app's main process, the only one where the entitlement store may run. */
-object MainProcess {
-
-    fun isMain(context: Context): Boolean {
-        val mainName = context.applicationInfo.processName ?: context.packageName
-        return isMain(mainName) { currentName(context) }
-    }
+/** Which process this is, for the rule that the entitlement store only runs in the app's main one. */
+enum class ProcessCheck {
+    MAIN,
+    SECONDARY,
 
     /**
-     * A process whose name can't be found counts as the main one: counting it as another would switch the app's own
-     * billing off, and a secondary process is only misread when its own name can't be found either.
+     * No source knew this process's name. Treated as main: treating it as secondary would switch the app's own
+     * billing off, and a secondary process only lands here if every source fails there too.
      */
-    internal fun isMain(mainName: String, currentName: () -> String?): Boolean {
-        val name = try {
-            currentName()
-        } catch (_: Exception) {
-            null
+    UNKNOWN,
+}
+
+object MainProcess {
+
+    fun check(context: Context): ProcessCheck {
+        val mainName = context.applicationInfo.processName ?: context.packageName
+        val sources: List<() -> String?> = if (Build.VERSION.SDK_INT >= 28) {
+            listOf({ Application.getProcessName() })
+        } else {
+            listOf({ runningName(context) }, ::cmdlineName)
         }
-        return name == null || name == mainName
+        return check(mainName, sources)
+    }
+
+    /** The first source that names the process decides; a source that throws or answers blank is skipped. */
+    internal fun check(mainName: String, sources: List<() -> String?>): ProcessCheck {
+        for (source in sources) {
+            val name = try {
+                source()
+            } catch (_: Exception) {
+                null
+            }
+            if (!name.isNullOrBlank()) return if (name == mainName) ProcessCheck.MAIN else ProcessCheck.SECONDARY
+        }
+        return ProcessCheck.UNKNOWN
     }
 
     // Application.getProcessName() is API 28; below it, the running process whose pid is ours.
-    private fun currentName(context: Context): String? = if (Build.VERSION.SDK_INT >= 28) {
-        Application.getProcessName()
-    } else {
+    private fun runningName(context: Context): String? {
         val pid = Process.myPid()
-        (context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager)
+        return (context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager)
             ?.runningAppProcesses
             ?.firstOrNull { it.pid == pid }
             ?.processName
     }
+
+    // The kernel's record of our command line: the process name, NUL-terminated.
+    private fun cmdlineName(): String? {
+        val bytes = ByteArray(CMDLINE_MAX)
+        var size = 0
+        File("/proc/self/cmdline").inputStream().use { input ->
+            while (size < bytes.size) {
+                val n = input.read(bytes, size, bytes.size - size)
+                if (n < 0) break
+                size += n
+            }
+        }
+        val end = (0 until size).firstOrNull { bytes[it] == 0.toByte() } ?: size
+        return String(bytes, 0, end, Charsets.UTF_8).trim()
+    }
+
+    private const val CMDLINE_MAX = 512
 }
