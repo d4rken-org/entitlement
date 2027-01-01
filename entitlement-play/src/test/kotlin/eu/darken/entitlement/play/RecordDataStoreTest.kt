@@ -375,7 +375,7 @@ class RecordDataStoreTest {
             val storage = storage(file(), CoroutineScope(Dispatchers.IO + job), listOf(hangingMigration(entered, release)))
             val stack = PlayStack(
                 scope, CONFIG, signalling(FakePort(scope), connecting), storage, clock = { now }, hooks, FakeScheduler(),
-                dispatcher = Dispatchers.Default,
+                main = Dispatchers.Default, dispatcher = Dispatchers.Default,
             )
             stack.start()
             entered.await()
@@ -435,7 +435,7 @@ class RecordDataStoreTest {
             val connecting = CompletableDeferred<Unit>()
             val stack = PlayStack(
                 scope, CONFIG, signalling(FakePort(scope), connecting), gated, clock = { now }, hooks, FakeScheduler(),
-                hydrationRetriesMs = List(5) { 100L }, dispatcher = Dispatchers.Default,
+                main = Dispatchers.Default, hydrationRetriesMs = List(5) { 100L }, dispatcher = Dispatchers.Default,
             )
             stack.start()
             firstReadFailed.await()

@@ -1,12 +1,17 @@
 package eu.darken.entitlement.play
 
+import android.app.Activity
 import android.content.Context
 import com.android.billingclient.api.AcknowledgePurchaseParams
 import com.android.billingclient.api.BillingClient
 import com.android.billingclient.api.BillingClientStateListener
+import com.android.billingclient.api.BillingFlowParams
 import com.android.billingclient.api.BillingResult
 import com.android.billingclient.api.PendingPurchasesParams
+import com.android.billingclient.api.ProductDetails
+import com.android.billingclient.api.QueryProductDetailsParams
 import com.android.billingclient.api.QueryPurchasesParams
+import com.android.billingclient.api.UnfetchedProduct
 import eu.darken.entitlement.ProductType
 import com.android.billingclient.api.Purchase as PlayPurchase
 
@@ -20,6 +25,12 @@ internal interface BillingClientPort {
         fun endConnection()
         fun queryPurchases(type: ProductType, onResult: (PlayResult, List<Purchase>) -> Unit)
         fun acknowledge(token: String, onResult: (PlayResult) -> Unit)
+
+        /** Details for [productIds], all of [type]: Play rejects a query that mixes product types. */
+        fun queryProductDetails(type: ProductType, productIds: List<String>, onResult: (PlayResult, DetailsAnswer) -> Unit)
+
+        /** Main thread only. Returns whether the sheet could open; how the purchase ends arrives as a purchase update. */
+        fun launchBillingFlow(activity: Activity, details: Details, offerToken: String?): PlayResult
     }
 }
 
@@ -45,14 +56,7 @@ internal class PlayBillingClientPort(private val context: Context) : BillingClie
         override fun endConnection() = client.endConnection()
 
         override fun queryPurchases(type: ProductType, onResult: (PlayResult, List<Purchase>) -> Unit) {
-            val params = QueryPurchasesParams.newBuilder()
-                .setProductType(
-                    when (type) {
-                        ProductType.ONE_TIME -> BillingClient.ProductType.INAPP
-                        ProductType.SUBSCRIPTION -> BillingClient.ProductType.SUBS
-                    },
-                )
-                .build()
+            val params = QueryPurchasesParams.newBuilder().setProductType(type.playType).build()
             client.queryPurchasesAsync(params) { result, purchases -> onResult(result.toPlayResult(), purchases.toPurchases()) }
         }
 
@@ -60,10 +64,71 @@ internal class PlayBillingClientPort(private val context: Context) : BillingClie
             val params = AcknowledgePurchaseParams.newBuilder().setPurchaseToken(token).build()
             client.acknowledgePurchase(params) { result -> onResult(result.toPlayResult()) }
         }
+
+        override fun queryProductDetails(
+            type: ProductType,
+            productIds: List<String>,
+            onResult: (PlayResult, DetailsAnswer) -> Unit,
+        ) {
+            val products = productIds.map {
+                QueryProductDetailsParams.Product.newBuilder().setProductId(it).setProductType(type.playType).build()
+            }
+            val params = QueryProductDetailsParams.newBuilder().setProductList(products).build()
+            client.queryProductDetailsAsync(params) { result, answer ->
+                val details = answer.productDetailsList.orEmpty().map { it.toDetails() }
+                val unfetched = answer.unfetchedProductList.orEmpty().map {
+                    Unfetched(
+                        productId = it.productId,
+                        type = it.productType.toProductType(),
+                        invalidIdFormat = it.statusCode == UnfetchedProduct.StatusCode.INVALID_PRODUCT_ID_FORMAT,
+                        status = it.statusCode,
+                    )
+                }
+                onResult(result.toPlayResult(), DetailsAnswer(details, unfetched))
+            }
+        }
+
+        override fun launchBillingFlow(activity: Activity, details: Details, offerToken: String?): PlayResult {
+            val product = BillingFlowParams.ProductDetailsParams.newBuilder()
+                .setProductDetails(details.handle as ProductDetails)
+                .apply { if (offerToken != null) setOfferToken(offerToken) }
+                .build()
+            val params = BillingFlowParams.newBuilder().setProductDetailsParamsList(listOf(product)).build()
+            return client.launchBillingFlow(activity, params).toPlayResult()
+        }
     }
 
     private companion object {
         fun BillingResult.toPlayResult() = PlayResult(responseCode, debugMessage.orEmpty())
+
+        val ProductType.playType: String
+            get() = when (this) {
+                ProductType.ONE_TIME -> BillingClient.ProductType.INAPP
+                ProductType.SUBSCRIPTION -> BillingClient.ProductType.SUBS
+            }
+
+        fun String?.toProductType(): ProductType? = when (this) {
+            BillingClient.ProductType.INAPP -> ProductType.ONE_TIME
+            BillingClient.ProductType.SUBS -> ProductType.SUBSCRIPTION
+            else -> null
+        }
+
+        fun ProductDetails.toDetails() = Details(
+            productId = productId,
+            type = productType.toProductType(),
+            oneTimePrice = oneTimePurchaseOfferDetails?.formattedPrice,
+            offers = subscriptionOfferDetails.orEmpty().map { offer ->
+                OfferDetails(
+                    basePlanId = offer.basePlanId,
+                    offerId = offer.offerId,
+                    offerToken = offer.offerToken,
+                    phases = offer.pricingPhases.pricingPhaseList.map {
+                        PricingPhase(it.formattedPrice, it.billingPeriod, it.priceAmountMicros)
+                    },
+                )
+            },
+            handle = this,
+        )
 
         /** Copies everything it keeps: nothing BillingClient hands over stays shared with it. */
         fun List<PlayPurchase>?.toPurchases(): List<Purchase> = orEmpty().map { p ->

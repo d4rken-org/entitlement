@@ -77,6 +77,9 @@ class EntitlementStore<S>(
 
     @Volatile
     private var state = engine.initial()
+
+    /** The provider's state as of the latest step, for a provider's calls outside the owner (Play: a call's start seq). */
+    val providerState: S get() = state.provider
     private val _view = MutableStateFlow(engine.derive(state, clock()))
 
     override val views: StateFlow<EntitlementView> = _view.asStateFlow()

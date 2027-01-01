@@ -1,5 +1,6 @@
 package eu.darken.entitlement.play
 
+import android.app.Activity
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
@@ -10,8 +11,10 @@ import eu.darken.entitlement.EntitlementConfig
 import eu.darken.entitlement.EntitlementHooks
 import eu.darken.entitlement.EntitlementView
 import eu.darken.entitlement.LogPriority
+import eu.darken.entitlement.Offer
 import eu.darken.entitlement.ProDisplay
 import eu.darken.entitlement.ProGate
+import eu.darken.entitlement.ProProduct
 import eu.darken.entitlement.Source
 import eu.darken.entitlement.android.MainProcess
 import eu.darken.entitlement.android.ProcessCheck
@@ -23,15 +26,40 @@ import eu.darken.entitlement.core.Outcome
 import eu.darken.entitlement.core.ProviderFailure
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.Executor
 
-/** The Play flavor: display and decisions, plus Restore and the acknowledgement worker's entry points. */
+/** The Play flavor: display and decisions, Restore, the purchase flow, and the acknowledgement worker's entry points. */
 interface PlayBilling : ProDisplay, ProGate {
     /** The upgrade screen opened: re-check Play, joining a check already running. */
     fun revalidate()
 
     /** Explicit Restore: a fresh lookup, mapped to what the user is told. */
     suspend fun restore(timeoutMs: Long = 15_000L): RestoreResult
+
+    /** What the upgrade screen can sell, priced by Play: one-time products, and subscriptions' configured offers. */
+    suspend fun offers(timeoutMs: Long = 15_000L): OffersResult
+
+    /** The check [launch] runs for [target], from a fresh lookup: for showing why a buy button is locked. */
+    suspend fun purchaseStatus(target: ProProduct, timeoutMs: Long = 10_000L): PurchaseCheck
+
+    /**
+     * Buys [target] ([offer]: one of its configured offers, null for a one-time product). One launch at a time,
+     * process-wide. Runs the purchase check and opens the sheet only if it says [PurchaseCheck.Clear]. Runs on the
+     * library's scope: cancelling the caller abandons only the wait.
+     */
+    suspend fun launch(activity: Activity, target: ProProduct, offer: Offer?): LaunchResult
+
+    /** How sheets ended without a purchase. One consumer; up to 16 are kept for it until it collects, the oldest dropped. */
+    val purchaseOutcomes: Flow<PurchaseOutcome>
+
+    val busy: StateFlow<BusyState>
 
     /** COMPLETE only once every unacknowledged purchase of a fresh lookup was acknowledged. */
     suspend fun ensureAllAcknowledged(): AckSweepResult
@@ -78,6 +106,7 @@ interface PlayBilling : ProDisplay, ProGate {
                     val main = Handler(Looper.getMainLooper())
                     val stack = PlayStack(
                         appScope, config, PlayBillingClientPort(app), records, clock, hooks, scheduler,
+                        main = Executor { main.post(it) }.asCoroutineDispatcher(),
                         afterAppStart = { main.post(it) },
                     )
                     stack to records::recoveredAt
@@ -133,6 +162,12 @@ sealed interface BillingFailure {
     /** Play didn't answer within the library's own bound. */
     data object Timeout : BillingFailure
 
+    /** Play said "already owned", and a complete lookup didn't find it. */
+    data object OwnershipMismatch : BillingFailure
+
+    /** Play has nothing to sell for [product] ([offer]) here: pulled, not in this region, or withheld for this user. */
+    data class OfferUnavailable(val product: ProProduct, val offer: Offer?) : BillingFailure
+
     /** A request Play rejects as malformed or unsupported; [debugMessage] is Play's text. */
     data class DeveloperError(val code: Int, val debugMessage: String) : BillingFailure
 
@@ -181,6 +216,18 @@ internal class PlayBillingImpl(
     override suspend fun restore(timeoutMs: Long): RestoreResult =
         restoreResult(stack.store.refresh(timeoutMs)) { stack.store.snapshot() }
 
+    override suspend fun offers(timeoutMs: Long): OffersResult = stack.purchases.offers(timeoutMs)
+
+    override suspend fun purchaseStatus(target: ProProduct, timeoutMs: Long): PurchaseCheck =
+        stack.purchases.purchaseStatus(target, timeoutMs)
+
+    override suspend fun launch(activity: Activity, target: ProProduct, offer: Offer?): LaunchResult =
+        stack.purchases.launch(activity, target, offer)
+
+    override val purchaseOutcomes: Flow<PurchaseOutcome> get() = stack.purchases.outcomes
+
+    override val busy: StateFlow<BusyState> get() = stack.purchases.busy
+
     override suspend fun ensureAllAcknowledged(): AckSweepResult = stack.ensureAllAcknowledged()
 
     override suspend fun runAckWork(inputData: Data, runAttemptCount: Int): ListenableWorker.Result =
@@ -214,6 +261,19 @@ internal class InertPlayBilling(private val inert: InertEntitlements) : PlayBill
 
     override suspend fun restore(timeoutMs: Long): RestoreResult =
         RestoreResult.Inconclusive(snapshot(), BillingFailure.Unavailable)
+
+    override suspend fun offers(timeoutMs: Long): OffersResult =
+        OffersResult.Failed(BillingFailure.Unavailable).also { inert.warnOnce() }
+
+    override suspend fun purchaseStatus(target: ProProduct, timeoutMs: Long): PurchaseCheck =
+        PurchaseCheck.CouldNotVerify(BillingFailure.Unavailable).also { inert.warnOnce() }
+
+    override suspend fun launch(activity: Activity, target: ProProduct, offer: Offer?): LaunchResult =
+        LaunchResult.Failed(BillingFailure.Unavailable).also { inert.warnOnce() }
+
+    override val purchaseOutcomes: Flow<PurchaseOutcome> = emptyFlow()
+
+    override val busy: StateFlow<BusyState> = MutableStateFlow(BusyState.Idle).asStateFlow()
 
     override suspend fun ensureAllAcknowledged(): AckSweepResult = AckSweepResult.RETRY.also { inert.warnOnce() }
 
