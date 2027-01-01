@@ -33,7 +33,23 @@ jobs:
           for module in entitlement-core entitlement-android entitlement-play; do
             test -f "$repo/$module/ci/$module-ci-sources.jar"
           done
-          unzip -p "$repo/entitlement-play/ci/entitlement-play-ci.aar" proguard.txt | grep -qF -- '-keepnames class * extends androidx.work.ListenableWorker'
-          grep -qF '<artifactId>entitlement-core</artifactId>' "$repo/entitlement-play/ci/entitlement-play-ci.pom"
-          grep -qF '<artifactId>entitlement-android</artifactId>' "$repo/entitlement-play/ci/entitlement-play-ci.pom"
-          grep -qF '<version>ci</version>' "$repo/entitlement-play/ci/entitlement-play-ci.pom"
+          unzip -o -q "$repo/entitlement-play/ci/entitlement-play-ci.aar" proguard.txt -d "$RUNNER_TEMP/aar"
+          grep -qF -- '-keepnames class * extends androidx.work.ListenableWorker' "$RUNNER_TEMP/aar/proguard.txt"
+          python3 - "$repo" <<'PY'
+          import sys, xml.etree.ElementTree as ET
+          repo, ns, group = sys.argv[1], {"m": "http://maven.apache.org/POM/4.0.0"}, "com.github.d4rken-org.entitlement"
+          expected = {
+              "entitlement-android": {("entitlement-core", "compile")},
+              "entitlement-play": {("entitlement-core", "compile"), ("entitlement-android", "runtime")},
+          }
+          for module, wanted in expected.items():
+              pom = ET.parse(f"{repo}/{module}/ci/{module}-ci.pom").getroot()
+              own = (pom.findtext("m:groupId", namespaces=ns), pom.findtext("m:artifactId", namespaces=ns), pom.findtext("m:version", namespaces=ns))
+              assert own == (group, module, "ci"), own
+              internal = {
+                  (d.findtext("m:artifactId", namespaces=ns), d.findtext("m:scope", namespaces=ns))
+                  for d in pom.findall("m:dependencies/m:dependency", ns)
+                  if d.findtext("m:groupId", namespaces=ns) == group and d.findtext("m:version", namespaces=ns) == "ci"
+              }
+              assert internal == wanted, (module, internal)
+          PY

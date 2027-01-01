@@ -197,8 +197,8 @@ internal class PurchaseFlow(
             return Committed.Done(LaunchResult.Failed(PlayDriver.threw("launchBillingFlow", e).toFailure().toBillingFailure()))
         }
         // Before the main looper runs PBL 8.3's repeat of this failure to the purchases listener.
-        inbox.post(PlayInput.LaunchReturned(launch, returned, startSeq, connection.id))
-        if (returned.killsConnection) live.dead(connection)
+        val launchReturned = PlayInput.LaunchReturned(launch, returned, startSeq, connection.id)
+        if (returned.killsConnection) live.dead(connection) { inbox.post(launchReturned) } else inbox.post(launchReturned)
         return Committed.Returned(returned)
     }
 
@@ -249,8 +249,8 @@ internal class PurchaseFlow(
                 connection.client.queryProductDetails(type, ids) { result, answer ->
                     if (answered.compareAndSet(false, true)) {
                         if (result.outcome != Outcome.OK) {
-                            inbox.post(PlayInput.ActionFailed(result, startSeq, connection.id))
-                            if (result.killsConnection) live.dead(connection)
+                            val failed = PlayInput.ActionFailed(result, startSeq, connection.id)
+                            if (result.killsConnection) live.dead(connection) { inbox.post(failed) } else inbox.post(failed)
                         }
                         cont.resume(result to answer)
                     }
