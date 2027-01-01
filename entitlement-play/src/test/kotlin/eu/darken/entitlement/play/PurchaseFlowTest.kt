@@ -240,6 +240,7 @@ class PurchaseFlowTest {
     fun `the purchase check, first match wins`() {
         assertEquals(PurchaseCheck.CouldNotVerify(BillingFailure.Timeout), purchaseCheck(iap, null))
         assertEquals(PurchaseCheck.CouldNotVerify(BillingFailure.Network), purchaseCheck(iap, report(view(), complete = false, confirmed = listOf(SUB_ID))))
+        assertEquals(PurchaseCheck.CouldNotVerify(BillingFailure.Network), purchaseCheck(iap, report(view(), complete = false, confirmed = listOf(IAP_ID))))
         val waiting = view(owned = listOf(ownedSub(true)), pending = listOf(PendingPayment(listOf(IAP_ID), iap)))
         assertEquals(PurchaseCheck.PaymentPending, purchaseCheck(sub, report(waiting)))
         assertEquals(PurchaseCheck.PaymentPending, purchaseCheck(sub, report(view(), pending = listOf(IAP_ID))))
@@ -256,6 +257,9 @@ class PurchaseFlowTest {
         assertEquals(PurchaseCheck.AlreadyPro(lifetime), purchaseCheck(iap, report(lifetime)))
         assertEquals(PurchaseCheck.AlreadyPro(lifetime), purchaseCheck(sub, report(lifetime)))
         assertEquals(PurchaseCheck.AlreadyPro(view()), purchaseCheck(iap, report(view(), confirmed = listOf(IAP_ID))))
+        // Only the target itself: another one-time product owned doesn't block it.
+        val otherLifetime = view(owned = listOf(OwnedPurchase(listOf("other.iap"), ProProduct("other.iap", ONE_TIME), 0L, false, true)))
+        assertEquals(PurchaseCheck.Clear, purchaseCheck(iap, report(otherLifetime)))
         // Anything that renews, unknown products included, blocks either target.
         val legacyRenews = view(owned = listOf(renewingLegacy))
         assertEquals(PurchaseCheck.RenewingSubscription, purchaseCheck(iap, report(legacyRenews)))
