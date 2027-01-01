@@ -1,0 +1,110 @@
+# entitlement
+
+Pro entitlement for d4rken-org apps: one policy core that decides whether the user has Pro, a Google Play Billing
+provider with its purchase flow, and a FOSS provider for sponsor unlocks.
+
+## Modules
+
+| Artifact | Platform | Contents |
+|---|---|---|
+| `entitlement-core` | JVM | Policy core, the store, display and decision APIs, the FOSS adapter, test fakes |
+| `entitlement-android` | Android | Main-process check, foreground re-checks, `FossEntitlements.create(context, ...)` |
+| `entitlement-play` | Android | Play Billing provider: connection, lookups, acknowledgements and their WorkManager safety net, purchase flow, DataStore record storage |
+
+A FOSS build depends on `entitlement-android` only (it brings `entitlement-core`) and resolves no Play artifact.
+
+## Installation
+
+Published through [JitPack](https://jitpack.io). Pin a release tag.
+
+```kotlin
+// settings.gradle.kts
+dependencyResolutionManagement {
+    repositories {
+        maven("https://jitpack.io")
+    }
+}
+
+// build.gradle.kts
+dependencies {
+    gplayImplementation("com.github.d4rken-org.entitlement:entitlement-play:<tag>")
+    fossImplementation("com.github.d4rken-org.entitlement:entitlement-android:<tag>")
+}
+```
+
+Consumers need at least Kotlin 2.2.10, minSdk 23, coroutines 1.10, lifecycle-process 2.8.3, DataStore 1.1 and
+WorkManager 2.8.1. The Play module uses Play Billing 8.3.
+
+## Play flavor
+
+Build the instance once, in the app's DI graph:
+
+```kotlin
+val billing = PlayBilling.create(
+    context = app,
+    appScope = appScope,                  // lives as long as the process
+    config = EntitlementConfig(
+        products = listOf(
+            ProProduct("upgrade.pro", ProductType.SUBSCRIPTION, offers = listOf(Offer("base"), Offer("base", "trial"))),
+            ProProduct("app.iap.upgrade.pro", ProductType.ONE_TIME),
+        ),
+    ),
+    hooks = hooks,                        // logging, bug reports, Pro-state history
+    storage = StorageOptions(),           // settings_gplay; sharedPrefsMigration for apps that used SharedPreferences
+    ackWorker = PurchaseAckWorker::class.java,
+)
+```
+
+`products` lists every product that grants Pro, legacy ids included. Outside the main process `create()` returns an
+inert instance that connects to nothing and never grants.
+
+The app keeps its acknowledgement worker at its current class name; WorkManager stores that name with enqueued work.
+Its `doWork()` delegates:
+
+```kotlin
+override suspend fun doWork(): Result = billing.runAckWork(inputData, runAttemptCount)
+```
+
+### Display and decisions
+
+- Rendering (badges, locked rows, the upgrade screen, themes, widgets) reads `ProDisplay`: `views`, `snapshot()`,
+  `firstFrame()`. A display read never allows an action.
+- Actions ask `ProGate`: `allows()` for ordinary Pro behavior, `decide()` where the free rule destroys or overwrites
+  something. `decide()` can return `Unresolved`; never destroy data on it.
+
+### Purchase flow
+
+For the upgrade screen: `revalidate()` when it opens, `offers()` for prices, `purchaseStatus(target)` to explain a
+locked button, `launch(activity, target, offer)` to buy (it runs the purchase check itself and returns a sealed
+result), `restore()`, `purchaseOutcomes` for how a sheet ended without a purchase, and `busy` to pause purchase actions
+while a launch runs. Errors arrive as `BillingFailure`; the app maps them to its own messages.
+
+## FOSS flavor
+
+The app keeps its unlock record and plugs its codec in as a `FossRecordStore`:
+
+```kotlin
+val entitlements = FossEntitlements.create(app, appScope, EntitlementConfig(products = emptyList()), hooks, recordStore)
+entitlements.persistUpgrade() // Created, AlreadyUnlocked or NotConfirmed
+```
+
+## Tests in apps
+
+`eu.darken.entitlement.testing` has `FakeProGate` and `FakeProDisplay` for the apps' unit tests.
+
+## R8
+
+`entitlement-play` ships a consumer rule that keeps the names of all `ListenableWorker` subclasses, so the ack worker's
+name stays stable across app versions. Nothing else needs a rule.
+
+## Building
+
+JDK 21 and the Android SDK (compileSdk 36):
+
+```sh
+./gradlew :entitlement-core:build :entitlement-android:testDebugUnitTest :entitlement-play:testDebugUnitTest
+```
+
+## License
+
+GPLv3, see [LICENSE](LICENSE).

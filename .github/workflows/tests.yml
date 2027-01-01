@@ -22,3 +22,5 @@ jobs:
         uses: d4rken-org/.github/actions/android-setup@76913f2f622f7c0f2e6fc020ee9aaf455753b29b
       - name: Build and test
         run: ./gradlew :entitlement-core:build :entitlement-android:assembleRelease :entitlement-android:testDebugUnitTest :entitlement-android:lintRelease :entitlement-play:assembleRelease :entitlement-play:testDebugUnitTest :entitlement-play:lintRelease
+      - name: Publish the way JitPack does
+        run: ./gradlew -Pversion=ci -Dmaven.repo.local="$RUNNER_TEMP/m2" :entitlement-core:publishReleasePublicationToMavenLocal :entitlement-android:publishReleasePublicationToMavenLocal :entitlement-play:publishReleasePublicationToMavenLocal
