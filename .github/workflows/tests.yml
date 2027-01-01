@@ -22,5 +22,18 @@ jobs:
         uses: d4rken-org/.github/actions/android-setup@76913f2f622f7c0f2e6fc020ee9aaf455753b29b
       - name: Build and test
         run: ./gradlew :entitlement-core:build :entitlement-android:assembleRelease :entitlement-android:testDebugUnitTest :entitlement-android:lintRelease :entitlement-play:assembleRelease :entitlement-play:testDebugUnitTest :entitlement-play:lintRelease
-      - name: Publish the way JitPack does
-        run: ./gradlew -Pversion=ci -Dmaven.repo.local="$RUNNER_TEMP/m2" :entitlement-core:publishReleasePublicationToMavenLocal :entitlement-android:publishReleasePublicationToMavenLocal :entitlement-play:publishReleasePublicationToMavenLocal
+      - name: Publish to a temporary Maven repository
+        run: ./gradlew --no-configuration-cache -Dmaven.repo.local="$RUNNER_TEMP/m2" :entitlement-core:publishReleasePublicationToMavenLocal :entitlement-android:publishReleasePublicationToMavenLocal :entitlement-play:publishReleasePublicationToMavenLocal -Pversion=ci
+      - name: Check the published artifacts
+        run: |
+          set -euo pipefail
+          repo="$RUNNER_TEMP/m2/com/github/d4rken-org/entitlement"
+          test -f "$repo/entitlement-core/ci/entitlement-core-ci.jar"
+          test -f "$repo/entitlement-android/ci/entitlement-android-ci.aar"
+          for module in entitlement-core entitlement-android entitlement-play; do
+            test -f "$repo/$module/ci/$module-ci-sources.jar"
+          done
+          unzip -p "$repo/entitlement-play/ci/entitlement-play-ci.aar" proguard.txt | grep -qF -- '-keepnames class * extends androidx.work.ListenableWorker'
+          grep -qF '<artifactId>entitlement-core</artifactId>' "$repo/entitlement-play/ci/entitlement-play-ci.pom"
+          grep -qF '<artifactId>entitlement-android</artifactId>' "$repo/entitlement-play/ci/entitlement-play-ci.pom"
+          grep -qF '<version>ci</version>' "$repo/entitlement-play/ci/entitlement-play-ci.pom"

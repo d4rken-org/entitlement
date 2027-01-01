@@ -8,6 +8,7 @@ import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertTrue
 
 /** One run of the app's ack worker. Input keys and modes are literals here: WorkManager persists them. */
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -46,7 +47,13 @@ class AckWorkTest {
         assertEquals("Failure", AckWork.run(periodic, 2, { now }) { awaitCancellation() }.kind)
         // Its deadline passed while it ran: nothing left to retry for.
         val soon = deadline(now + testScheduler.currentTime + 1_000L)
-        assertEquals("Failure", AckWork.run(soon, 0, { now + testScheduler.currentTime }) { awaitCancellation() }.kind)
+        var swept = false
+        val result = AckWork.run(soon, 0, { now + testScheduler.currentTime }) {
+            swept = true
+            awaitCancellation()
+        }
+        assertEquals("Failure", result.kind)
+        assertTrue(swept)
     }
 
     @Test

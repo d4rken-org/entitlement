@@ -93,7 +93,10 @@ internal data class PlayState(
     val upSinceSeq: Long = 0L,
     val failStreak: Int = 0,
     val reconnectPending: Boolean = false,
-    /** Someone needed billing while a connection attempt was running: if it fails, try again at once, once. */
+    /**
+     * A call waited for a connection while an attempt was running: if that attempt fails, the next one starts without
+     * the backoff, once. Kept if the caller stops waiting meanwhile; that costs one attempt.
+     */
     val demandWhileConnecting: Boolean = false,
     val snapshots: Map<ProductType, List<Purchase>> = emptyMap(),
     val events: List<EventEntry> = emptyList(),
@@ -161,7 +164,7 @@ internal class PlayReducer(config: EntitlementConfig) : ProviderReducer<PlayStat
                 queuedRequests = s.queuedRequests - input.requestId,
                 lookup = s.lookup?.let { it.copy(waiters = it.waiters - input.requestId) },
             )
-            PlayInput.Demand -> onDemand(s, o)
+            PlayInput.Demand -> onDemand(s, o, remember = true)
             Input.Foreground -> onForeground(s, o)
             // Only the timer of the latest failure counts: an older one must not cut the current backoff short.
             is PlayInput.ReconnectDue -> if (s.reconnectPending && input.connId == s.connId) connect(s, o) else s
@@ -225,7 +228,8 @@ internal class PlayReducer(config: EntitlementConfig) : ProviderReducer<PlayStat
             availabilitySeq = s.seq,
             settled = true,
         )
-        if (!s.demandWhileConnecting) o.fx += PlayEffect.ScheduleReconnect(s.connId, backoffMs(streak))
+        // After this step's replies: a waiting Restore hears of this failure before the next client is built.
+        o.fx += PlayEffect.ScheduleReconnect(s.connId, if (s.demandWhileConnecting) 0L else backoffMs(streak))
         report(next, if (next.unavailable) ProviderAnswer.Unavailable else ProviderAnswer.TemporaryFailure, o)
         // Requests waiting for a connection get this failure now, not a timeout: a device without Play billing answers
         // a Restore with "unavailable" at once. A caller who still wants a fresh answer asks again.
@@ -233,14 +237,18 @@ internal class PlayReducer(config: EntitlementConfig) : ProviderReducer<PlayStat
             next.queuedRequests.forEach { o.replies += ProviderReply(it, false, decisive.toFailure()) }
             next = next.copy(queuedRequests = emptyList())
         }
-        return if (s.demandWhileConnecting) connect(next.copy(demandWhileConnecting = false), o) else next
+        return next.copy(demandWhileConnecting = false)
     }
 
-    private fun onDemand(s: PlayState, o: Out): PlayState = when {
+    /**
+     * Cuts a pending backoff short. [remember]: a call is waiting for the connection, so an attempt that is still
+     * running and fails skips its backoff too. A refresh isn't remembered: it gets that failure as its answer.
+     */
+    private fun onDemand(s: PlayState, o: Out, remember: Boolean = false): PlayState = when {
         !s.started || s.connUp -> s
         s.reconnectPending -> connect(s, o)
-        // An attempt is running: it may still come up; if it fails, the demand skips that failure's backoff.
-        else -> s.copy(demandWhileConnecting = true)
+        remember -> s.copy(demandWhileConnecting = true)
+        else -> s
     }
 
     // ---- lookups ----

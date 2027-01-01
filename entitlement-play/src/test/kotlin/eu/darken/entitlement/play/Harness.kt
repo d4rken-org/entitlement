@@ -19,7 +19,8 @@ internal fun owned(
     purchaseTime: Long = 0L,
 ) = Purchase(token, listOf(id), PurchaseState.PURCHASED, purchaseTime, acknowledged, autoRenewing)
 
-internal fun pending(id: String, token: String = "t-$id") = Purchase(token, listOf(id), PurchaseState.PENDING)
+internal fun pending(id: String, token: String = "t-$id", purchaseTime: Long = 0L, acknowledged: Boolean = false) =
+    Purchase(token, listOf(id), PurchaseState.PENDING, purchaseTime, acknowledged)
 
 internal val BU = PlayResult(Codes.BILLING_UNAVAILABLE)
 internal val NET = PlayResult(Codes.NETWORK_ERROR)

@@ -11,7 +11,10 @@ import kotlin.test.assertIs
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
-/** Lookup and connection races, history recovery and held confirmations, against the pure reducer. */
+/**
+ * Lookup and connection races, partial lookups, purchase events and pending payments, history recovery and held
+ * confirmations, and the grace-hint clock, against the pure reducer.
+ */
 class ReviewFindingsTest {
     private val hour = 60 * 60 * 1000L
 
@@ -470,6 +473,7 @@ class ReviewFindingsTest {
             lose()
             now += 7 * DAY
             assertEquals(Entitlement.Free(FreeBasis.HistoryExpired), entitlement)
+            assertTrue(view.owned.isEmpty())
         }
     }
 
@@ -508,18 +512,20 @@ class ReviewFindingsTest {
     }
 
     @Test
-    fun `a partial lookup's reply shows raced events and what answered, not the failed type's old snapshot`(): Unit =
-        with(Harness()) {
+    fun `a partial lookup's reply shows raced events and what answered, not the failed type's old snapshot`() {
+        for ((eventTime, answerTime) in listOf(3L to 2L, 2L to 3L)) with(Harness()) {
             ready(sub = listOf(owned(SUB_ID, token = "old", purchaseTime = 1L), pending(SUB_ID, token = "p")))
             refresh(id = 7)
-            event(owned(SUB_ID, token = "new", purchaseTime = 3L))
-            answer(ONE_TIME, owned(IAP_ID, purchaseTime = 2L))
+            event(owned(SUB_ID, token = "new", purchaseTime = eventTime))
+            answer(ONE_TIME, owned(IAP_ID, purchaseTime = answerTime))
             fail(SUBSCRIPTION, NET)
             val reply = all<Effect.Reply>().single().report
-            assertEquals(listOf(3L, 2L), reply.view.owned.map { it.purchaseTimeMs })
+            val newestFirst = listOf(SUB_ID to eventTime, IAP_ID to answerTime).sortedByDescending { it.second }
+            assertEquals(newestFirst, reply.view.owned.map { it.productIds.single() to it.purchaseTimeMs })
             assertEquals(listOf(listOf(SUB_ID)), reply.view.pending.map { it.productIds })
             assertEquals(view, reply.view)
         }
+    }
 
     @Test
     fun `a half-failed first lookup keeps the connection only for an owned purchase or a known pending payment`() {
@@ -538,6 +544,14 @@ class ReviewFindingsTest {
             answer(SUBSCRIPTION, pending("legacy.unknown"))
             assertFalse(state.connUp)
             assertTrue(all<PlayEffect.ScheduleReconnect>().isNotEmpty())
+        }
+        with(Harness()) {
+            hydrate()
+            up()
+            fail(ONE_TIME, NET)
+            answer(SUBSCRIPTION, owned(SUB_ID))
+            assertTrue(state.connUp)
+            assertTrue(all<PlayEffect.ScheduleReconnect>().isEmpty())
         }
         with(Harness()) {
             hydrate(confirmedAt(now - DAY))

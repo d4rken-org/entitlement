@@ -230,8 +230,8 @@ class PurchaseFlowTest {
         assertEquals(2, s.edge.clients.size)
         s.edge.up()
         runCurrent()
+        assertTrue(offers.isCompleted) // no virtual time passed: nothing waited out a backoff
         assertIs<OffersResult.Loaded>(offers.await())
-        assertEquals(0L, testScheduler.currentTime)
     }
 
     @Test
@@ -239,7 +239,8 @@ class PurchaseFlowTest {
         val other = ProProduct("other.iap", ONE_TIME)
         val s = setup(config = EntitlementConfig(listOf(sub, iap, other)))
         val result = s.billing.offers() as OffersResult.Loaded
-        assertEquals(listOf(ONE_TIME to listOf(IAP_ID, "other.iap")), s.edge.detailQueries.filter { it.first == ONE_TIME })
+        assertEquals(2, s.edge.detailQueries.size)
+        assertEquals(setOf(SUBSCRIPTION to listOf(SUB_ID), ONE_TIME to listOf(IAP_ID, "other.iap")), s.edge.detailQueries.toSet())
         assertEquals(listOf(other), result.unavailable)
         assertTrue(s.hooks.bugs.isEmpty())
     }
@@ -333,14 +334,13 @@ class PurchaseFlowTest {
         assertEquals(PurchaseCheck.CouldNotVerify(BillingFailure.ServiceUnavailable), s.billing.purchaseStatus(sub))
         assertFalse(s.stack.store.providerState.connUp)
         s.edge.answers[ONE_TIME] = { PlayResult.OK to emptyList() }
-        val started = testScheduler.currentTime
         val next = async { s.billing.purchaseStatus(sub) }
         runCurrent()
         assertEquals(2, s.edge.clients.size)
         s.edge.up()
         runCurrent()
+        assertTrue(next.isCompleted) // no virtual time passed: nothing waited out a backoff
         assertEquals(PurchaseCheck.Clear, next.await())
-        assertEquals(started, testScheduler.currentTime)
     }
 
     @Test

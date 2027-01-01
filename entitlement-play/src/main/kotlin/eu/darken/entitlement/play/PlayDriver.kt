@@ -189,8 +189,10 @@ internal class PlayDriver(
     private fun onDisconnected(connection: Connection, timeout: Job) {
         connection.setupSettled.set(true)
         timeout.cancel()
-        live.dead(connection)
+        // Posted first: a call that finds no live connection asks for one, and that request must reach the owner after
+        // this loss, not before it while the owner still thinks the connection is up.
         post(PlayInput.ConnectionLost(connection.id, PlayResult(Codes.SERVICE_DISCONNECTED, "billing service disconnected")))
+        live.dead(connection)
     }
 
     private fun disconnect(connId: Long) {

@@ -278,21 +278,19 @@ class StoreTest {
 
     @Test
     fun `display reads and a tick never write the record`() = runTest {
-        val edge = FakePort(backgroundScope)
-        edge.answers[SUBSCRIPTION] = { PlayResult.OK to listOf(owned(SUB_ID)) }
-        val storage = FakeStorage()
+        val edge = FakePort(backgroundScope) // Play never answers: no ownership answer can write
+        val storage = FakeStorage(confirmedAt(base - 6 * DAY))
         val store = store(edge, storage)
-        edge.up()
-        runCurrent()
-        val written = storage.written.toList()
-        assertEquals(1, written.size)
+        assertIs<ProBasis.Grace>((store.views.value.entitlement as Entitlement.Pro).basis)
+        slept = 2 * DAY // past the end of grace, with no timer firing: only the tick republishes
         store.snapshot()
         store.decide()
         store.firstFrame()
         store.views.first()
         store.post(Input.Tick)
         runCurrent()
-        assertEquals(written, storage.written)
+        assertEquals(Entitlement.Free(FreeBasis.HistoryExpired), store.views.value.entitlement) // the tick republished
+        assertTrue(storage.written.isEmpty())
     }
 
     @Test
@@ -381,8 +379,8 @@ class StoreTest {
         assertEquals(2, edge.clients.size)
         edge.up()
         runCurrent()
+        assertTrue(report.isCompleted) // no virtual time passed: nothing waited out the backoff
         assertEquals(listOf(SUB_ID), report.await()!!.confirmedProducts)
-        assertTrue(testScheduler.currentTime < 2_000L)
     }
 
     @Test
