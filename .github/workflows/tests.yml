@@ -47,9 +47,9 @@ jobs:
               own = (pom.findtext("m:groupId", namespaces=ns), pom.findtext("m:artifactId", namespaces=ns), pom.findtext("m:version", namespaces=ns))
               assert own == (group, module, "ci"), own
               internal = {
-                  (d.findtext("m:artifactId", namespaces=ns), d.findtext("m:scope", namespaces=ns))
+                  (d.findtext("m:artifactId", namespaces=ns), d.findtext("m:version", namespaces=ns), d.findtext("m:scope", namespaces=ns))
                   for d in pom.findall("m:dependencies/m:dependency", ns)
-                  if d.findtext("m:groupId", namespaces=ns) == group and d.findtext("m:version", namespaces=ns) == "ci"
+                  if d.findtext("m:groupId", namespaces=ns) == group
               }
-              assert internal == wanted, (module, internal)
+              assert internal == {(artifact, "ci", scope) for artifact, scope in wanted}, (module, internal)
           PY
