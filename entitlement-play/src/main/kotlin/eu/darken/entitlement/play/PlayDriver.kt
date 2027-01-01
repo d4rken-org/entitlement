@@ -63,20 +63,28 @@ internal class LiveConnection {
         }
     }
 
-    /** Only [connection] itself: a replacement must not be dropped for its predecessor's death. */
-    fun dead(connection: Connection) {
+    /**
+     * Only [connection] itself: a replacement must not be dropped for its predecessor's death. [announce] tells the owner,
+     * under the same lock as [currentOrAsk]: a caller either got the connection before it died, or asks for the next one
+     * after the owner has heard of the loss.
+     */
+    fun dead(connection: Connection, announce: () -> Unit = {}) {
         synchronized(lock) {
             connection.dead.set(true)
             _current.compareAndSet(connection, null)
+            announce()
         }
+    }
+
+    /** The live connection, or null after asking the owner for one ([PlayInput.Demand]). */
+    fun currentOrAsk(inbox: Inbox): Connection? = synchronized(lock) {
+        _current.value ?: null.also { inbox.post(PlayInput.Demand) }
     }
 }
 
 /** The live connection, or the next one; asking for it cuts a reconnect backoff short. Unbounded: callers bound it. */
-internal suspend fun LiveConnection.await(inbox: Inbox): Connection = current.value ?: run {
-    inbox.post(PlayInput.Demand)
-    current.filterNotNull().first()
-}
+internal suspend fun LiveConnection.await(inbox: Inbox): Connection =
+    currentOrAsk(inbox) ?: current.filterNotNull().first()
 
 /** The cause's class and stack, not its message or cause chain: those come from code outside the library. */
 internal fun sanitized(what: String, e: Exception) =
@@ -189,10 +197,9 @@ internal class PlayDriver(
     private fun onDisconnected(connection: Connection, timeout: Job) {
         connection.setupSettled.set(true)
         timeout.cancel()
-        // Posted first: a call that finds no live connection asks for one, and that request must reach the owner after
-        // this loss, not before it while the owner still thinks the connection is up.
-        post(PlayInput.ConnectionLost(connection.id, PlayResult(Codes.SERVICE_DISCONNECTED, "billing service disconnected")))
-        live.dead(connection)
+        live.dead(connection) {
+            post(PlayInput.ConnectionLost(connection.id, PlayResult(Codes.SERVICE_DISCONNECTED, "billing service disconnected")))
+        }
     }
 
     private fun disconnect(connId: Long) {

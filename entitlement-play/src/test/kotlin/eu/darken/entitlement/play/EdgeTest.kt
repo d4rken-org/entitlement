@@ -5,7 +5,6 @@ import eu.darken.entitlement.core.*
 import eu.darken.entitlement.ProductType.ONE_TIME
 import eu.darken.entitlement.ProductType.SUBSCRIPTION
 import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.async
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
@@ -14,6 +13,7 @@ import kotlin.coroutines.EmptyCoroutineContext
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
+import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -73,16 +73,16 @@ class EdgeTest {
     }
 
     @Test
-    fun `Play's disconnect is posted while the connection is still live, so a waiter's demand comes after it`() = runTest {
+    fun `a lost connection is gone for every caller by the time the owner hears of it`() = runTest {
         val port = FakePort(backgroundScope)
         val live = LiveConnection()
         val posted = mutableListOf<Input>()
-        var liveAtLoss: Connection? = null
-        val inbox = Inbox().apply {
-            post = {
-                if (it is PlayInput.ConnectionLost) liveAtLoss = live.current.value
-                posted += it
-            }
+        val inbox = Inbox()
+        var askedAtLoss: Connection? = null
+        inbox.post = {
+            posted += it
+            // A caller that asks at the very moment the loss reaches the owner.
+            if (it is PlayInput.ConnectionLost) askedAtLoss = live.currentOrAsk(inbox)
         }
         val acks = AckRunner(backgroundScope, inbox, live, FakeScheduler(), Diagnostics(TestHooks()))
         val driver = PlayDriver(port, backgroundScope, inbox, live, acks, Diagnostics(TestHooks()))
@@ -94,17 +94,13 @@ class EdgeTest {
         port.up()
         run(PlayEffect.StartQueries(1L)) // the owner accepted it: live
         runCurrent()
-        val connection = live.current.value!!
+        assertNotNull(live.current.value)
         posted.clear()
         port.disconnect()
-        assertEquals(connection, liveAtLoss)
-        assertNull(live.current.value)
-        val waiter = async { live.await(inbox) } // a call starting right after Play reported it
-        runCurrent()
+        assertNull(askedAtLoss)
         val lost = posted.first() as PlayInput.ConnectionLost
         assertEquals(1L to Codes.SERVICE_DISCONNECTED, lost.connId to lost.result.code)
         assertEquals(listOf<Input>(lost, PlayInput.Demand), posted)
-        waiter.cancel()
     }
 
     @Test

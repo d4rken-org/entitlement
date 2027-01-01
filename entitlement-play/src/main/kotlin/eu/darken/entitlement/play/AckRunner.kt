@@ -177,8 +177,8 @@ internal class AckRunner(
             return Result.ACKNOWLEDGED
         }
         // For the owner: availability, and a dead connection it may not have heard of.
-        inbox.post(PlayInput.ActionFailed(result, startSeq, call.connection.id))
-        if (result.killsConnection) live.dead(call.connection)
+        val failed = PlayInput.ActionFailed(result, startSeq, call.connection.id)
+        if (result.killsConnection) live.dead(call.connection) { inbox.post(failed) } else inbox.post(failed)
         return when (result.outcome) {
             Outcome.UNAVAILABLE -> Result.UNAVAILABLE
             Outcome.PERMANENT -> {

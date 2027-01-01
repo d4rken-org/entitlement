@@ -223,6 +223,30 @@ class PolicyTest {
         }
 
     @Test
+    fun `a refresh and a waiting call during a failing attempt get one failure reply and one reconnect without backoff`(): Unit =
+        with(Harness()) {
+            hydrate()
+            val attempt = state.connId
+            refresh(id = 7L)
+            feed(PlayInput.Demand)
+            clear()
+            lose(BU)
+            val reply = all<Effect.Reply>().single()
+            assertEquals(7L to Codes.BILLING_UNAVAILABLE, reply.requestId to reply.report.failure!!.code)
+            assertTrue(state.queuedRequests.isEmpty())
+            assertEquals(listOf(PlayEffect.ScheduleReconnect(attempt, 0L)), all<PlayEffect.ScheduleReconnect>())
+            assertTrue(all<PlayEffect.Connect>().isEmpty())
+            // Another waiting call before the timer fires reconnects; the old timer then starts nothing.
+            feed(PlayInput.Demand)
+            feed(PlayInput.ReconnectDue(attempt))
+            assertEquals(listOf(PlayEffect.Connect(attempt + 1)), all<PlayEffect.Connect>())
+            up()
+            answer(ONE_TIME)
+            answer(SUBSCRIPTION)
+            assertEquals(1, all<Effect.Reply>().size)
+        }
+
+    @Test
     fun `a demand while connected leaves a later loss its backoff`(): Unit = with(Harness()) {
         ready()
         feed(PlayInput.Demand)
