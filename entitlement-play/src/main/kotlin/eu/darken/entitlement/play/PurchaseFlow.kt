@@ -185,6 +185,8 @@ internal class PurchaseFlow(
         if (!state.connUp || state.connId != connection.id || last == null || !last.isComplete || last.connId != connection.id) {
             return Committed.Done(LaunchResult.Blocked(PurchaseCheck.CouldNotVerify(BillingFailure.ServiceUnavailable)))
         }
+        // Play said something is owned since the check, and the silent lookup hasn't told the view yet.
+        if (state.reconciling != null) return Committed.Done(LaunchResult.AlreadyBusy)
         // What the owner learned since the check counts too: a purchase or pending payment that arrived meanwhile.
         blockers(launch.product, view).let { if (it != PurchaseCheck.Clear) return Committed.Done(LaunchResult.Blocked(it)) }
         // A screen closed during the preparation; the user starts again from the one that replaced it.
@@ -288,7 +290,7 @@ internal class BusyTracker {
     private val _state = MutableStateFlow<BusyState>(BusyState.Idle)
     val state: StateFlow<BusyState> = _state.asStateFlow()
 
-    /** False while anything is busy. */
+    /** Claims busy for [product]'s launch; false while anything is busy. */
     @Synchronized
     fun tryLaunch(product: ProProduct): Boolean {
         if (_state.value != BusyState.Idle) return false

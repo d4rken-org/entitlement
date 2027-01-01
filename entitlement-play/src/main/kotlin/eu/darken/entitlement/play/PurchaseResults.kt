@@ -78,17 +78,18 @@ sealed interface LaunchResult {
 }
 
 /**
- * How a sheet ended without a purchase. [launchId]: the open sheet's launch, else the latest launch whose sheet opened,
- * also when Play calls back again after that sheet ended. Null only if no sheet opened in this process yet (a purchase
- * started outside the app).
+ * How a sheet ended without a purchase. [launchId]: the open sheet's launch, else the latest launch whose sheet opened
+ * in this process, also for a callback Play sends after that sheet ended; null if none opened yet. Play's callbacks
+ * name no launch: this is the latest sheet when the library processed the callback, not proof of where it came from.
  */
 data class PurchaseOutcome(val launchId: Long?, val kind: Kind) {
     sealed interface Kind {
         data object Cancelled : Kind
 
         /**
-         * Play said the product is already owned; a silent lookup is reconciling it, and [PlayBilling.busy] is
-         * [BusyState.Restoring] until it finishes.
+         * Play said the product is already owned; a silent lookup is reconciling it. While it runs, [PlayBilling.busy]
+         * is [BusyState.Restoring] with the named launch's product, unless another launch is in flight or
+         * [PurchaseOutcome.launchId] is null. The outcome can be collected after the lookup finished.
          */
         data object AlreadyOwned : Kind
 
