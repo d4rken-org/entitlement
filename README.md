@@ -69,6 +69,10 @@ Its `doWork()` delegates:
 override suspend fun doWork(): Result = billing.runAckWork(inputData, runAttemptCount)
 ```
 
+An app that sets its own WorkManager configuration (e.g. for a worker factory) on WorkManager 2.8.x writes
+`override fun getWorkManagerConfiguration()`: there `Configuration.Provider` is a Java interface, and the
+`workManagerConfiguration` property form only compiles from 2.9 on.
+
 ### Display and decisions
 
 - Rendering (badges, locked rows, the upgrade screen, themes, widgets) reads `ProDisplay`: `views`, `snapshot()`,
