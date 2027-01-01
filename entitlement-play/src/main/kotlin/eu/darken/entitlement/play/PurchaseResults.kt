@@ -8,10 +8,10 @@ import eu.darken.entitlement.ProProduct
 sealed interface PurchaseCheck {
     data object Clear : PurchaseCheck
 
-    /** A known Pro product is owned in the current answer. */
+    /** Owned in the current answer: the one-time target itself, or for a subscription target any known Pro product. */
     data class AlreadyPro(val view: EntitlementView) : PurchaseCheck
 
-    /** The target is the one-time purchase and a subscription, known or not, still renews: buying it bills twice. */
+    /** A subscription, known or not, still renews: buying the target as well bills twice. */
     data object RenewingSubscription : PurchaseCheck
 
     /** Play is still processing a payment for a Pro product; it refuses to sell another meanwhile. */

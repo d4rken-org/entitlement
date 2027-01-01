@@ -298,17 +298,28 @@ internal fun productOffers(product: ProProduct, details: Details?): List<Product
 internal fun purchaseCheck(target: ProProduct, report: LookupReport?): PurchaseCheck {
     if (report == null) return PurchaseCheck.CouldNotVerify(BillingFailure.Timeout)
     if (!report.isComplete) return PurchaseCheck.CouldNotVerify(report.failure.toBillingFailure())
-    return blockers(target, report.view, report.pendingProducts.isNotEmpty(), report.confirmedProducts.isNotEmpty())
+    return blockers(target, report.view, report.pendingProducts.isNotEmpty(), report.confirmedProducts)
 }
 
-/** What [v] says against buying [target]; [pending] and [confirmed]: a lookup's own findings beyond [v]. */
-internal fun blockers(target: ProProduct, v: EntitlementView, pending: Boolean = false, confirmed: Boolean = false): PurchaseCheck =
-    when {
+/**
+ * What [v] says against buying [target] (D13): a subscriber whose subscription no longer renews may still buy the
+ * one-time product. [pending] and [confirmed]: a lookup's own findings beyond [v].
+ */
+internal fun blockers(
+    target: ProProduct,
+    v: EntitlementView,
+    pending: Boolean = false,
+    confirmed: List<String> = emptyList(),
+): PurchaseCheck {
+    val ownedKnown = v.owned.mapNotNull { it.product?.id } + confirmed
+    return when {
         pending || v.pending.any { it.product != null } -> PurchaseCheck.PaymentPending
-        confirmed || v.owned.any { it.product != null } -> PurchaseCheck.AlreadyPro(v)
-        target.type == ProductType.ONE_TIME && v.hasAutoRenewing -> PurchaseCheck.RenewingSubscription
+        target.type == ProductType.ONE_TIME && target.id in ownedKnown -> PurchaseCheck.AlreadyPro(v)
+        target.type == ProductType.SUBSCRIPTION && ownedKnown.isNotEmpty() -> PurchaseCheck.AlreadyPro(v)
+        v.hasAutoRenewing -> PurchaseCheck.RenewingSubscription
         else -> PurchaseCheck.Clear
     }
+}
 
 /** After Play said [target] is already owned: what the silent restore found. [now] when it didn't answer in time. */
 internal fun alreadyOwnedResult(target: ProProduct, report: LookupReport?, now: () -> EntitlementView): LaunchResult {
