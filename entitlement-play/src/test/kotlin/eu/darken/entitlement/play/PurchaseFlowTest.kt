@@ -677,6 +677,34 @@ class PurchaseFlowTest {
     }
 
     @Test
+    fun `BILLING_UNAVAILABLE ending a sheet is a declined payment, from the launch call it is unavailable`() = runTest {
+        val s = setup()
+        val outcomes = mutableListOf<PurchaseOutcome>()
+        backgroundScope.launch { s.billing.purchaseOutcomes.toList(outcomes) }
+        val shown = s.billing.launch(activity, sub, base) as LaunchResult.SheetShown
+        s.edge.purchasesUpdated(BU) // Play's "Declined" sheet for a declined card
+        runCurrent()
+        assertEquals(listOf(PurchaseOutcome(shown.launchId, PurchaseOutcome.Kind.PaymentDeclined)), outcomes)
+        assertFalse(s.stack.store.providerState.unavailable)
+        assertTrue(s.stack.store.views.value.entitlement != Entitlement.Free(FreeBasis.Unavailable))
+        assertIs<LaunchResult.SheetShown>(s.billing.launch(activity, sub, base)) // another payment method
+
+        s.edge.launchAnswer = { BU }
+        assertEquals(LaunchResult.Failed(BillingFailure.Unavailable), s.billing.launch(activity, sub, base))
+        runCurrent()
+        assertEquals(1, outcomes.size) // the launch's echo adds no declined payment
+        assertTrue(s.stack.store.providerState.unavailable)
+        assertTrue(s.hooks.bugs.isEmpty())
+    }
+
+    @Test
+    fun `a declined payment maps alike with or without a sheet to name`() {
+        val launch = SheetLaunch(3L, sub, base)
+        assertEquals(PurchaseOutcome(3L, PurchaseOutcome.Kind.PaymentDeclined), PlayEffect.PurchaseFlowResult(BU, launch).toOutcome())
+        assertEquals(PurchaseOutcome(null, PurchaseOutcome.Kind.PaymentDeclined), PlayEffect.PurchaseFlowResult(BU, null).toOutcome())
+    }
+
+    @Test
     fun `a callback after the sheet's purchase still names its launch`() = runTest {
         val s = setup()
         val shown = s.billing.launch(activity, sub, base) as LaunchResult.SheetShown

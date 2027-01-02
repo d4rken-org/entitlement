@@ -93,6 +93,13 @@ data class PurchaseOutcome(val launchId: Long?, val kind: Kind) {
          */
         data object AlreadyOwned : Kind
 
+        /**
+         * Play couldn't charge the user's payment method: BILLING_UNAVAILABLE in the purchase callback (Play Billing
+         * docs, BillingResponseCode). Play shows the user its own message, for a declined card its "Declined" sheet;
+         * billing itself still works here, and the user can retry with another payment method.
+         */
+        data object PaymentDeclined : Kind
+
         data class Failed(val cause: BillingFailure) : Kind
     }
 }
