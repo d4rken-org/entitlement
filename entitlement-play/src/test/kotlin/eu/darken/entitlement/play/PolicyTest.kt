@@ -46,6 +46,15 @@ class PolicyTest {
     }
 
     @Test
+    fun `a confirmation dated after now grants no grace until the clock reaches it`(): Unit = with(Harness()) {
+        // A clock set back, or a restored or edited file.
+        hydrate(confirmedAt(now + DAY, IAP_ID))
+        assertEquals(Entitlement.Free(FreeBasis.HistoryExpired), entitlement)
+        now += DAY
+        assertEquals(Entitlement.Pro(ProBasis.Grace(untilMs = now + 30 * DAY)), entitlement)
+    }
+
+    @Test
     fun `without history every failure is free and settled`(): Unit = with(Harness()) {
         hydrate()
         up()

@@ -221,6 +221,15 @@ class ReviewFindingsTest {
         assertEquals(1, all<PlayEffect.StartQueries>().size)
     }
 
+    @Test
+    fun `a daily re-check is due at once when the last check is dated after now`(): Unit = with(Harness()) {
+        ready(sub = listOf(owned(SUB_ID)))
+        clear()
+        now -= DAY // the clock was set back
+        feed(Input.Tick)
+        assertEquals(1, all<PlayEffect.StartQueries>().size)
+    }
+
     // ---- the policy/provider contract ----
 
     @Test

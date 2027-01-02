@@ -140,9 +140,9 @@ class Policy(private val catalog: PolicyCatalog, private val source: Source) {
             Input.HistoryUnrecoverable -> release(s.copy(storedClassPending = false), fx)
             is Input.Update -> onUpdate(s, input.update, now, fx)
             // Processes that never come to the foreground live for weeks: re-check daily so a lapsed subscription ends
-            // and a live one keeps its confirmation fresh.
+            // and a live one keeps its confirmation fresh. A check dated after now (the clock was set back) is due too.
             Input.Tick -> {
-                if (s.hydrated && now - s.lastOwnershipCheckAt >= REVALIDATE_MS) fx += Effect.RevalidateProvider
+                if (s.hydrated && now - s.lastOwnershipCheckAt !in 0..<REVALIDATE_MS) fx += Effect.RevalidateProvider
                 s
             }
             is Input.PersistDone -> s.copy(
@@ -307,7 +307,8 @@ class Policy(private val catalog: PolicyCatalog, private val source: Source) {
             st.liveAbsent -> Entitlement.Free(FreeBasis.ConfirmedAbsent)
             verdict is Verdict.Confirmed && catalog.kindOf(verdict.productId) == Kind.PERMANENT ->
                 Entitlement.Pro(ProBasis.Unlocked)
-            verdict is Verdict.Confirmed && now - verdict.at < catalog.graceMs(verdict.productId) ->
+            // A confirmation dated after now (a clock set back, a restored or edited file) grants no grace.
+            verdict is Verdict.Confirmed && now - verdict.at in 0..<catalog.graceMs(verdict.productId) ->
                 Entitlement.Pro(ProBasis.Grace(untilMs = verdict.at + catalog.graceMs(verdict.productId)))
             verdict is Verdict.Absent -> Entitlement.Free(FreeBasis.ConfirmedAbsent)
             verdict is Verdict.Confirmed -> Entitlement.Free(FreeBasis.HistoryExpired)

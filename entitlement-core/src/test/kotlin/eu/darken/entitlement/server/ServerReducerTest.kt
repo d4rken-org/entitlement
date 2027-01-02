@@ -261,6 +261,12 @@ class ServerReducerTest {
         assertEquals("B", recovered.policy.record.owner)
     }
 
+    @Test
+    fun `a stored confirmation dated after now grants no grace`() {
+        val s = run(Input.Hydrated(confirmedBy("A", at = now + DAY)), reported(1, TEMPORARY, "A"))
+        assertEquals(Entitlement.Free(FreeBasis.HistoryExpired), s.entitlement())
+    }
+
     // ---- requests ----
 
     @Test

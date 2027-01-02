@@ -4,7 +4,12 @@ package eu.darken.entitlement
 data class EntitlementConfig(
     /** Every product that grants Pro, legacy ids included. */
     val products: List<ProProduct>,
+    /**
+     * Grace after the last confirmation of a subscription, or of a product the app doesn't know, while the provider
+     * has no current answer. A confirmation dated after the device's clock grants none.
+     */
     val graceSubscriptionMs: Long = 7 * DAY_MS,
+    /** The same after a one-time product. */
     val graceOneTimeMs: Long = 30 * DAY_MS,
     /** How long [ProGate.decide] may wait for the provider's first answer, the history read included. */
     val decisionDeadlineMs: Long = 2_000L,
