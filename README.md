@@ -125,6 +125,14 @@ The purchase check blocks a one-time product while any configured one-time produ
 a subscription while any configured product is owned. A subscription that no longer renews doesn't block a one-time
 product; anything that still renews blocks both.
 
+A sheet that Play ends with "already owned" reports its outcome once the library's silent lookup for the product
+finished: `PurchaseOutcome.Kind.AlreadyOwned` if it was found (owned or pending), else `Kind.Failed` with
+`BillingFailure.OwnershipMismatch` (Play's account owns it, the lookup didn't see it: typically another Google account)
+or why the lookup failed.
+
+`offers()` fails at once with `BillingFailure.Unavailable` while the connection's last failure was BILLING_UNAVAILABLE,
+instead of waiting out its timeout; it asks for a new connection, which the next call uses.
+
 `PurchaseOutcome.Kind.PaymentDeclined` is BILLING_UNAVAILABLE ending a purchase attempt. It isn't a `BillingFailure`
 and doesn't mark billing unavailable. Play may already have told the user, as with its "Declined" sheet for a declined
 card.

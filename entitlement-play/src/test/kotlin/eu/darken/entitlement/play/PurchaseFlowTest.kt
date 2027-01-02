@@ -237,6 +237,40 @@ class PurchaseFlowTest {
     }
 
     @Test
+    fun `offers fail at once while the connection last failed with BILLING_UNAVAILABLE, and the next call reconnects`() = runTest {
+        val s = setup(connect = false)
+        s.edge.lose(BU) // backing off
+        runCurrent()
+        val offers = async { s.billing.offers() }
+        runCurrent()
+        assertTrue(offers.isCompleted) // no virtual time passed: nothing waited for the timeout
+        assertEquals(OffersResult.Failed(BillingFailure.Unavailable), offers.await())
+        assertEquals(2, s.edge.clients.size) // it still asked for a connection
+        assertTrue(s.edge.detailQueries.isEmpty())
+
+        s.edge.up() // Play billing works again
+        runCurrent()
+        assertIs<OffersResult.Loaded>(s.billing.offers())
+    }
+
+    @Test
+    fun `offers still wait for a connection whose last failure wasn't BILLING_UNAVAILABLE`() = runTest {
+        val s = setup(connect = false)
+        s.edge.lose(BU)
+        runCurrent()
+        assertEquals(OffersResult.Failed(BillingFailure.Unavailable), s.billing.offers())
+        runCurrent() // the reconnect it asked for starts
+        s.edge.lose(NET) // and fails differently
+        runCurrent()
+        val offers = async { s.billing.offers() }
+        runCurrent()
+        assertFalse(offers.isCompleted)
+        s.edge.up()
+        runCurrent()
+        assertIs<OffersResult.Loaded>(offers.await())
+    }
+
+    @Test
     fun `one details query per product type, and a product Play leaves out is unavailable`() = runTest {
         val other = ProProduct("other.iap", ONE_TIME)
         val s = setup(config = EntitlementConfig(listOf(sub, iap, other)))
@@ -717,7 +751,8 @@ class PurchaseFlowTest {
         s.edge.purchasesUpdated(PlayResult(Codes.ITEM_ALREADY_OWNED))
         runCurrent()
         assertEquals(PurchaseOutcome(next.launchId, PurchaseOutcome.Kind.Failed(BillingFailure.OfferUnavailable(sub, trial))), outcomes.first())
-        assertEquals(PurchaseOutcome(next.launchId, PurchaseOutcome.Kind.AlreadyOwned), outcomes.first())
+        // The silent lookup found neither product.
+        assertEquals(PurchaseOutcome(next.launchId, PurchaseOutcome.Kind.Failed(BillingFailure.OwnershipMismatch)), outcomes.first())
     }
 
     @Test
@@ -809,16 +844,44 @@ class PurchaseFlowTest {
     }
 
     @Test
-    fun `a silent lookup that fails ends the busy state too`() = runTest {
+    fun `a silent lookup that fails ends the busy state too, and the outcome says why`() = runTest {
         val s = setup()
-        assertIs<LaunchResult.SheetShown>(s.billing.launch(activity, iap, null))
+        val outcomes = mutableListOf<PurchaseOutcome>()
+        backgroundScope.launch { s.billing.purchaseOutcomes.toList(outcomes) }
+        val shown = s.billing.launch(activity, iap, null) as LaunchResult.SheetShown
         s.edge.answers[ONE_TIME] = null
         s.edge.purchasesUpdated(PlayResult(Codes.ITEM_ALREADY_OWNED))
         runCurrent()
         assertEquals(BusyState.Restoring(iap), s.billing.busy.value)
+        assertEquals(emptyList(), outcomes) // the ending waits for the lookup
         s.edge.disconnect()
         runCurrent()
         assertEquals(BusyState.Idle, s.billing.busy.value)
+        assertEquals(listOf(PurchaseOutcome(shown.launchId, PurchaseOutcome.Kind.Failed(BillingFailure.ServiceUnavailable))), outcomes)
+    }
+
+    @Test
+    fun `already owned that the silent lookup doesn't find is a mismatch, reported once busy ended`() = runTest {
+        val s = setup()
+        val shown = s.billing.launch(activity, iap, null) as LaunchResult.SheetShown
+        // Owned by the Google account Play's sheet used, not by the one the library's lookup sees.
+        s.edge.purchasesUpdated(PlayResult(Codes.ITEM_ALREADY_OWNED))
+        runCurrent()
+        assertEquals(BusyState.Idle, s.billing.busy.value)
+        val outcome = s.billing.purchaseOutcomes.first()
+        assertEquals(PurchaseOutcome(shown.launchId, PurchaseOutcome.Kind.Failed(BillingFailure.OwnershipMismatch)), outcome)
+        assertTrue(s.hooks.bugs.isEmpty())
+    }
+
+    @Test
+    fun `already owned with a pending payment for it is reconciled`() = runTest {
+        val s = setup()
+        val shown = s.billing.launch(activity, iap, null) as LaunchResult.SheetShown
+        s.edge.answers[ONE_TIME] = { PlayResult.OK to listOf(pending(IAP_ID)) }
+        s.edge.purchasesUpdated(PlayResult(Codes.ITEM_ALREADY_OWNED))
+        runCurrent()
+        assertEquals(PurchaseOutcome(shown.launchId, PurchaseOutcome.Kind.AlreadyOwned), s.billing.purchaseOutcomes.first())
+        assertTrue(s.billing.snapshot().pending.any { IAP_ID in it.productIds })
     }
 
     @Test
@@ -912,11 +975,36 @@ class PurchaseFlowTest {
     @Test
     fun `already owned with no sheet ever opened reconciles without a busy product`(): Unit = with(Harness()) {
         ready()
-        feed(PlayInput.PurchasesUpdated(PlayResult(Codes.ITEM_ALREADY_OWNED), emptyList()))
+        val alreadyOwned = PlayResult(Codes.ITEM_ALREADY_OWNED)
+        feed(PlayInput.PurchasesUpdated(alreadyOwned, emptyList()))
         assertTrue(state.lookup != null)
         assertEquals(null, state.reconciling)
         assertEquals(emptyList(), all<PlayEffect.Reconciling>())
-        assertEquals(listOf(PlayEffect.PurchaseFlowResult(PlayResult(Codes.ITEM_ALREADY_OWNED), null)), all<PlayEffect.PurchaseFlowResult>())
+        assertEquals(emptyList(), all<PlayEffect.PurchaseFlowResult>())
+        // Without a product to look for, any known one counts.
+        answer(ONE_TIME, owned(IAP_ID))
+        answer(SUBSCRIPTION)
+        assertEquals(listOf(PlayEffect.PurchaseFlowResult(alreadyOwned, null)), all<PlayEffect.PurchaseFlowResult>())
+        assertEquals(emptyList(), state.alreadyOwned)
+    }
+
+    @Test
+    fun `every held already-owned ending gets the lookup's result, a partial one included`(): Unit = with(Harness()) {
+        ready()
+        val first = SheetLaunch(1L, iap, null)
+        feed(PlayInput.LaunchReturned(first, PlayResult.OK, state.seq, state.connId))
+        val alreadyOwned = PlayResult(Codes.ITEM_ALREADY_OWNED)
+        feed(PlayInput.PurchasesUpdated(alreadyOwned, emptyList()))
+        // Play repeating itself while that lookup runs: the next lookup answers both.
+        feed(PlayInput.PurchasesUpdated(alreadyOwned, emptyList()))
+        fail(ONE_TIME, NET)
+        answer(SUBSCRIPTION)
+        assertEquals(emptyList(), all<PlayEffect.PurchaseFlowResult>())
+        fail(ONE_TIME, NET)
+        answer(SUBSCRIPTION)
+        val held = PlayEffect.PurchaseFlowResult(alreadyOwned, first, unreconciled = BillingFailure.Network)
+        assertEquals(listOf(held, held), all<PlayEffect.PurchaseFlowResult>())
+        assertEquals(PurchaseOutcome(1L, PurchaseOutcome.Kind.Failed(BillingFailure.Network)), held.toOutcome())
     }
 
     @Test
@@ -937,6 +1025,8 @@ class PurchaseFlowTest {
         val next = SheetLaunch(5L, iap, null)
         feed(PlayInput.LaunchReturned(next, PlayResult.OK, state.seq, state.connId))
         feed(PlayInput.PurchasesUpdated(PlayResult(Codes.ITEM_ALREADY_OWNED), emptyList()))
+        answer(ONE_TIME, owned(IAP_ID)) // the silent lookup that ending waits for
+        answer(SUBSCRIPTION)
         assertEquals(
             listOf(
                 PlayEffect.PurchaseFlowResult(NET, null),

@@ -66,6 +66,9 @@ internal class PurchaseFlow(
     suspend fun offers(timeoutMs: Long): OffersResult {
         val sold = config.products.filter { it.type == ProductType.ONE_TIME || it.offers.isNotEmpty() }
         if (sold.isEmpty()) return OffersResult.Loaded(emptyList(), emptyList())
+        // The connection last failed with BILLING_UNAVAILABLE: answer that now rather than wait out the timeout for an
+        // attempt that would likely say it again. Asking still starts that attempt, for the next call.
+        if (store.providerState.unavailable && live.currentOrAsk(inbox) == null) return OffersResult.Failed(BillingFailure.Unavailable)
         val answers = coroutineScope {
             sold.groupBy { it.type }.map { (type, products) ->
                 async { products to (withTimeoutOrNull(timeoutMs) { details(type, products) } ?: TypeDetails.Failed(BillingFailure.Timeout)) }
@@ -385,7 +388,7 @@ internal fun PlayEffect.PurchaseFlowResult.toOutcome(): PurchaseOutcome {
     val launch = launch
     val kind = when {
         result.outcome == Outcome.CANCELLED -> PurchaseOutcome.Kind.Cancelled
-        result.outcome == Outcome.ALREADY_OWNED -> PurchaseOutcome.Kind.AlreadyOwned
+        result.outcome == Outcome.ALREADY_OWNED -> unreconciled?.let { PurchaseOutcome.Kind.Failed(it) } ?: PurchaseOutcome.Kind.AlreadyOwned
         result.code == Codes.BILLING_UNAVAILABLE -> PurchaseOutcome.Kind.PaymentDeclined
         result.outcome == Outcome.ITEM_UNAVAILABLE && launch != null ->
             PurchaseOutcome.Kind.Failed(BillingFailure.OfferUnavailable(launch.product, launch.offer))
