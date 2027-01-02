@@ -121,6 +121,10 @@ result), `restore()`, `purchaseOutcomes` for how a sheet ended without a purchas
 while a launch runs, or while the library silently restores a product Play called already owned after the sheet
 opened. Errors arrive as `BillingFailure`; the app maps them to its own messages.
 
+The purchase check blocks a one-time product while any configured one-time product is owned, a legacy id included, and
+a subscription while any configured product is owned. A subscription that no longer renews doesn't block a one-time
+product; anything that still renews blocks both.
+
 `PurchaseOutcome.Kind.PaymentDeclined` is BILLING_UNAVAILABLE ending a purchase attempt. It isn't a `BillingFailure`
 and doesn't mark billing unavailable. Play may already have told the user, as with its "Declined" sheet for a declined
 card.
