@@ -99,15 +99,21 @@ data class PolicyState(
      * stored one-time class, so it isn't written until the history is read, given up on, or superseded.
      */
     val heldPartial: Boolean = false,
+    /**
+     * While the stored history is unreadable, an owner reset replaced a record that wasn't the untouched placeholder:
+     * the in-memory record is what the file holds once the writes land, so the history, once read, is discarded. An
+     * empty record alone can't tell "reset here" from "not read yet".
+     */
+    val storedSuperseded: Boolean = false,
 ) {
     /**
      * [Record.everProAt] once it is known, 0 for none. Null before the history is read, and while it is unreadable
-     * unless Pro was confirmed in this process: that confirmation is newer than anything stored.
+     * unless Pro was confirmed in this process, or [storedSuperseded]: either is newer than anything stored.
      */
     internal val knownEverProAt: Long?
         get() = when {
             !hydrated -> null
-            hydrationFailed && record.everProAt == 0L -> null
+            hydrationFailed && !storedSuperseded && record.everProAt == 0L -> null
             else -> record.everProAt
         }
 }
@@ -164,10 +170,15 @@ class Policy(private val catalog: PolicyCatalog, private val source: Source) {
         var next = s.copy(status = update.status)
         if (update.owner != null && update.owner != s.record.owner) {
             val reset = Record(owner = update.owner)
-            // Unread history that nothing in this process replaced may be this owner's own: the placeholder takes the
-            // owner without a write, so the retried read still finds it.
-            if (s.hydrationFailed && s.record.verdict == Verdict.None) before = s.copy(record = reset)
             next = next.copy(record = reset, lastOwnershipCheckAt = 0L)
+            if (s.hydrationFailed && s.record.verdict == Verdict.None && !s.storedSuperseded) {
+                // Unread history that nothing in this process replaced may be this owner's own: the placeholder takes
+                // the owner without a write, so the retried read still finds it.
+                before = s.copy(record = reset)
+            } else if (s.hydrationFailed) {
+                // Written, and the stored history no longer applies. A held partial confirmation was the replaced owner's.
+                next = next.copy(storedSuperseded = true, storedClassPending = false, heldPartial = false)
+            }
         }
         val answer = update.answer ?: return persistIfDirty(before, next, fx)
         next = when (answer) {
@@ -202,12 +213,19 @@ class Policy(private val catalog: PolicyCatalog, private val source: Source) {
 
     private fun onHistoryRecovered(s: PolicyState, input: Input.HistoryRecovered, fx: MutableList<Effect>): PolicyState {
         if (!s.hydrationFailed) return s
-        // Installation A's history read back while B reports: B's history is what is in memory, and it is known now.
-        // Written over A's, which the owner reset held back while the file was unread.
-        if (s.record.owner != null && input.record.owner != s.record.owner) {
+        // Installation A's history read back while B reports, or one a reset here superseded: what is in memory is the
+        // history, and it is known now. Written over the stored one: a placeholder's reset wasn't written, and another
+        // reset's write may not have landed.
+        if (s.storedSuperseded || (s.record.owner != null && input.record.owner != s.record.owner)) {
             val version = s.recordVersion + 1
             fx += Effect.Persist(s.record, version)
-            return s.copy(hydrationFailed = false, storedClassPending = false, heldPartial = false, recordVersion = version)
+            return s.copy(
+                hydrationFailed = false,
+                storedClassPending = false,
+                heldPartial = false,
+                storedSuperseded = false,
+                recordVersion = version,
+            )
         }
         // A verdict the provider gave in this process is newer than anything on disk; otherwise the recovered one applies.
         val fresh = s.record.verdict == Verdict.None
@@ -317,7 +335,7 @@ class Policy(private val catalog: PolicyCatalog, private val source: Source) {
         return EntitlementView(
             entitlement = entitlement,
             settled = st.settled,
-            historyKnown = s.hydrated && (!s.hydrationFailed || verdict != Verdict.None),
+            historyKnown = s.hydrated && (!s.hydrationFailed || verdict != Verdict.None || s.storedSuperseded),
             owned = st.owned.map {
                 OwnedPurchase(it.productIds, catalog.productOf(it.productIds), it.since, it.autoRenewing, it.acknowledged)
             },

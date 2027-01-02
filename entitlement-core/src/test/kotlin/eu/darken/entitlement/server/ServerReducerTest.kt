@@ -262,6 +262,24 @@ class ServerReducerTest {
     }
 
     @Test
+    fun `an owner back after a reset gets nothing from its older unread history`() {
+        // The file holds A's confirmation from yesterday; none of the writes below land.
+        val s = run(
+            Input.Hydrated(Record(), readFailed = true),
+            reported(1, grants(), "A"),
+            reported(2, TEMPORARY, "B"),
+        )
+        val back = engine.reduce(s, reported(3, TEMPORARY, "A"), now)
+        assertEquals(listOf(Record(owner = "A")), back.effects.filterIsInstance<Effect.Persist>().map { it.record })
+        assertEquals(Entitlement.Free(FreeBasis.NoHistory), back.state.entitlement())
+        assertTrue(back.state.view().historyKnown)
+
+        val recovered = engine.reduce(back.state, Input.HistoryRecovered(confirmedBy("A")), now)
+        assertEquals(Entitlement.Free(FreeBasis.NoHistory), recovered.state.entitlement())
+        assertEquals(listOf(Record(owner = "A")), recovered.effects.filterIsInstance<Effect.Persist>().map { it.record })
+    }
+
+    @Test
     fun `a stored confirmation dated after now grants no grace`() {
         val s = run(Input.Hydrated(confirmedBy("A", at = now + DAY)), reported(1, TEMPORARY, "A"))
         assertEquals(Entitlement.Free(FreeBasis.HistoryExpired), s.entitlement())
