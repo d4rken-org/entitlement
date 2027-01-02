@@ -45,8 +45,8 @@ enum class FailureKind {
     NOT_READY,
 
     /**
-     * The installation is revoked: Free at once, shown as unavailable until a [ServerOutcome.Grants] report. Its stored
-     * grace ends as with a Free answer.
+     * The installation is revoked: Free at once. It is stored as a complete Free answer, so grace ends for good and a
+     * restart reads it as such; until a [ServerOutcome.Grants] report, this process shows it as unavailable.
      */
     REVOKED,
 }
