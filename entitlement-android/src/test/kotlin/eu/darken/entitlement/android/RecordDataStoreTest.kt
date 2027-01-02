@@ -11,6 +11,7 @@ import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import eu.darken.entitlement.Entitlement
 import eu.darken.entitlement.EntitlementHooks
+import eu.darken.entitlement.FreeBasis
 import eu.darken.entitlement.LogPriority
 import eu.darken.entitlement.ProBasis
 import eu.darken.entitlement.ProState
@@ -215,6 +216,51 @@ class RecordDataStoreTest {
 
         library(f) { it.write(Record(Verdict.Absent(now), unconfirmedSince = 0L, everProAt = now - 2 * DAY)) }
         assertEquals(LegacyKeys(now - 2 * DAY, SUB_ID, lastAbsentAt = now, proUnconfirmedAt = 0L), oldApp(f) { LegacyApp.read(it) })
+    }
+
+    @Test
+    fun `an absence keeps the latest confirmation date not after it, and a restart reads that one`() = io {
+        val hour = 60 * 60 * 1000L
+        // A confirmation dated tomorrow in the file (the clock was ahead when it was written). This process confirmed
+        // an hour ago without that write landing, then got a complete no-purchase answer.
+        val f = file()
+        oldApp(f) { LegacyApp.confirm(it, SUB_ID, now + DAY) }
+        library(f) { it.write(Record(Verdict.Absent(now), everProAt = now - hour)) }
+        val keys = oldApp(f) { LegacyApp.read(it) }
+        assertEquals(now - hour, keys.lastProAt)
+        assertEquals(false, LegacyApp.grace(keys, now))
+
+        // The restart: the last confirmation it sees is the real one, not tomorrow.
+        val job = SupervisorJob()
+        try {
+            val started = CompletableDeferred<Unit>()
+            val restarted = store(CoroutineScope(Dispatchers.Default + job), storage(f, CoroutineScope(Dispatchers.IO + job)), started, emptyList())
+            restarted.start()
+            assertEquals(now - hour, restarted.knownEverProAt.first { it != null })
+            assertEquals(Entitlement.Free(FreeBasis.ConfirmedAbsent), restarted.views.first { it.historyKnown }.entitlement)
+        } finally {
+            job.cancelAndJoin()
+        }
+
+        // What the merge keeps: the stored date for a record that never read it, the record's own when its
+        // confirmation's write was conflated away.
+        val unread = file("unread")
+        oldApp(unread) { LegacyApp.confirm(it, SUB_ID, now - 10 * DAY) }
+        library(unread) { it.write(Record(Verdict.Absent(now))) }
+        assertEquals(now - 10 * DAY, library(unread) { it.read() }.everProAt)
+
+        val conflated = file("conflated")
+        oldApp(conflated) { LegacyApp.confirm(it, SUB_ID, now - 10 * DAY) }
+        library(conflated) { it.write(Record(Verdict.Absent(now), everProAt = now - hour)) }
+        assertEquals(now - hour, library(conflated) { it.read() }.everProAt)
+
+        // Only dates after the absence: its own time keeps the bit.
+        val onlyLater = file("only-later")
+        oldApp(onlyLater) { LegacyApp.confirm(it, SUB_ID, now + DAY) }
+        library(onlyLater) { it.write(Record(Verdict.Absent(now))) }
+        val read = library(onlyLater) { it.read() }
+        assertIs<Verdict.Absent>(read.verdict)
+        assertEquals(now, read.everProAt)
     }
 
     @Test
