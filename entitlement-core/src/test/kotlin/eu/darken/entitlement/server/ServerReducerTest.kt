@@ -1,0 +1,268 @@
+package eu.darken.entitlement.server
+
+import eu.darken.entitlement.Entitlement
+import eu.darken.entitlement.EntitlementView
+import eu.darken.entitlement.FreeBasis
+import eu.darken.entitlement.ProBasis
+import eu.darken.entitlement.Source
+import eu.darken.entitlement.core.DAY
+import eu.darken.entitlement.core.Effect
+import eu.darken.entitlement.core.Engine
+import eu.darken.entitlement.core.EngineState
+import eu.darken.entitlement.core.EngineStep
+import eu.darken.entitlement.core.Input
+import eu.darken.entitlement.core.Policy
+import eu.darken.entitlement.core.PolicyCatalog
+import eu.darken.entitlement.core.Record
+import eu.darken.entitlement.core.Verdict
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
+
+/** The server provider and the policy, stepped by hand. */
+class ServerReducerTest {
+    private val now = 100 * DAY
+    private val engine = Engine(
+        Policy(PolicyCatalog.from(SERVER_CONFIG), Source("server")),
+        ServerReducer(setOf(FEEDER, SUBSCRIBER)),
+    )
+
+    private fun run(vararg inputs: Input, from: EngineState<ServerState> = engine.initial()): EngineState<ServerState> =
+        inputs.fold(from) { s, i -> engine.reduce(s, i, now).state }
+
+    private fun EngineState<ServerState>.view(at: Long = now): EntitlementView = engine.derive(this, at)
+    private fun EngineState<ServerState>.entitlement(at: Long = now) = view(at).entitlement
+
+    private fun confirmedBy(owner: String?, at: Long = now - DAY) =
+        Record(Verdict.Confirmed(at, SUBSCRIBER), everProAt = at, owner = owner)
+
+    private fun EngineStep<ServerState>.replies() = effects.filterIsInstance<Effect.Reply>()
+
+    // ---- the four answers ----
+
+    @Test
+    fun `a grant is Pro and settled, for either tier, and names the tier`() {
+        for (tier in listOf(FEEDER, SUBSCRIBER)) {
+            val s = run(Input.Hydrated(Record()), reported(1, grants(tier)))
+            assertEquals(Entitlement.Pro(ProBasis.Confirmed(listOf(tier))), s.entitlement())
+            assertTrue(s.view().settled)
+            assertEquals(listOf(listOf(tier)), s.view().owned.map { it.productIds })
+        }
+    }
+
+    @Test
+    fun `a complete answer without a configured product is Free and ends grace`() {
+        for (outcome in listOf(grants(), grants("platinum-legacy"))) {
+            val s = run(Input.Hydrated(confirmedBy("A")), reported(1, outcome))
+            assertEquals(Entitlement.Free(FreeBasis.ConfirmedAbsent), s.entitlement())
+            assertTrue(s.view().settled)
+        }
+    }
+
+    @Test
+    fun `a free answer stays free through later failures`() {
+        val s = run(
+            Input.Hydrated(confirmedBy("A")),
+            reported(1, grants()),
+            reported(2, TEMPORARY),
+            reported(3, NOT_READY),
+        )
+        assertEquals(Entitlement.Free(FreeBasis.ConfirmedAbsent), s.entitlement())
+    }
+
+    @Test
+    fun `a failure after a confirmation is grace from that confirmation, and settled`() {
+        for (failure in listOf(TEMPORARY, NOT_READY)) {
+            val s = run(Input.Hydrated(Record()), reported(1, grants(SUBSCRIBER)), reported(2, failure))
+            assertEquals(Entitlement.Pro(ProBasis.Grace(untilMs = now + 7 * DAY)), s.entitlement())
+            assertTrue(s.view().settled)
+        }
+    }
+
+    @Test
+    fun `a revoked installation is free at once, and stays free until the server grants`() {
+        var s = run(Input.Hydrated(confirmedBy("A")), reported(1, REVOKED))
+        assertEquals(Entitlement.Free(FreeBasis.Unavailable), s.entitlement())
+        assertTrue(s.view().settled)
+
+        s = run(reported(2, NOT_READY), reported(3, TEMPORARY), from = s)
+        assertEquals(Entitlement.Free(FreeBasis.Unavailable), s.entitlement())
+
+        s = run(reported(4, grants(SUBSCRIBER)), from = s)
+        assertEquals(Entitlement.Pro(ProBasis.Confirmed(listOf(SUBSCRIBER))), s.entitlement())
+    }
+
+    // ---- ordering ----
+
+    @Test
+    fun `the newest attempt wins, whatever order the reports arrive in`() {
+        val older = run(Input.Hydrated(Record()), reported(2, grants()), reported(1, grants(SUBSCRIBER)))
+        assertEquals(Entitlement.Free(FreeBasis.ConfirmedAbsent), older.entitlement())
+
+        // Attempts that finish within one millisecond are told apart by id alone.
+        val same = run(Input.Hydrated(Record()), reported(5, grants(SUBSCRIBER)), reported(5, grants()))
+        assertEquals(Entitlement.Pro(ProBasis.Confirmed(listOf(SUBSCRIBER))), same.entitlement())
+    }
+
+    @Test
+    fun `reports before the history is read replay in order at start, each one counting`() {
+        // A complete Free answer and then a failure: grace from the stored confirmation ends.
+        val freeThenFailure = run(reported(1, grants()), reported(2, TEMPORARY), Input.Hydrated(confirmedBy("A")))
+        assertEquals(Entitlement.Free(FreeBasis.ConfirmedAbsent), freeThenFailure.entitlement())
+
+        // A confirmation and then a failure: grace from that confirmation.
+        val proThenFailure = run(reported(1, grants(SUBSCRIBER)), reported(2, TEMPORARY), Input.Hydrated(Record()))
+        assertEquals(Entitlement.Pro(ProBasis.Grace(untilMs = now + 7 * DAY)), proThenFailure.entitlement())
+
+        // Out of order before start: the older one is dropped as after start.
+        val late = run(reported(2, grants()), reported(1, grants(SUBSCRIBER)), Input.Hydrated(Record()))
+        assertEquals(Entitlement.Free(FreeBasis.ConfirmedAbsent), late.entitlement())
+    }
+
+    @Test
+    fun `replayed reports win over a history that could only be read later`() {
+        val free = run(
+            reported(1, grants()),
+            reported(2, TEMPORARY),
+            Input.Hydrated(Record(), readFailed = true),
+            Input.HistoryRecovered(confirmedBy("A")),
+        )
+        assertEquals(Entitlement.Free(FreeBasis.ConfirmedAbsent), free.entitlement())
+
+        val pro = run(
+            reported(1, grants(SUBSCRIBER)),
+            reported(2, TEMPORARY),
+            Input.Hydrated(Record(), readFailed = true),
+            Input.HistoryRecovered(Record(Verdict.Absent(now - DAY), owner = "A")),
+        )
+        assertEquals(Entitlement.Pro(ProBasis.Grace(untilMs = now + 7 * DAY)), pro.entitlement())
+    }
+
+    @Test
+    fun `the source is asked to revalidate only once the history is read, then on every foreground`() {
+        assertEquals(emptyList(), engine.reduce(engine.initial(), Input.Foreground, now).effects)
+        val start = engine.reduce(engine.initial(), Input.Hydrated(Record()), now)
+        assertEquals(listOf<Effect>(ServerEffect.Revalidate), start.effects.filterIsInstance<ServerEffect>())
+        assertEquals(listOf<Effect>(ServerEffect.Revalidate), engine.reduce(start.state, Input.Foreground, now).effects)
+    }
+
+    // ---- owners ----
+
+    @Test
+    fun `a new installation whose first report fails gets no grace from the previous one`() {
+        val s = run(Input.Hydrated(Record()), reported(1, grants(SUBSCRIBER), "A"), reported(2, TEMPORARY, "B"))
+        assertEquals(Entitlement.Free(FreeBasis.NoHistory), s.entitlement())
+        assertEquals(Record(owner = "B"), s.policy.record)
+    }
+
+    @Test
+    fun `a late report for the previous installation is dropped`() {
+        val s = run(Input.Hydrated(Record()), reported(2, grants(), "B"), reported(1, grants(SUBSCRIBER), "A"))
+        assertEquals(Entitlement.Free(FreeBasis.ConfirmedAbsent), s.entitlement())
+        assertEquals("B", s.policy.record.owner)
+    }
+
+    @Test
+    fun `a restart with another installation's stored history resets it and stores the new owner`() {
+        val hydrated = run(Input.Hydrated(confirmedBy("A")))
+        assertEquals(Entitlement.Pro(ProBasis.Grace(untilMs = now + 6 * DAY)), hydrated.entitlement())
+
+        val step = engine.reduce(hydrated, reported(1, TEMPORARY, "B"), now)
+        assertEquals(Entitlement.Free(FreeBasis.NoHistory), step.state.entitlement())
+        assertEquals(listOf(Record(owner = "B")), step.effects.filterIsInstance<Effect.Persist>().map { it.record })
+    }
+
+    @Test
+    fun `the same installation keeps its history, and a report without an owner doesn't reset it`() {
+        for (owner in listOf("A", null)) {
+            val s = run(Input.Hydrated(confirmedBy("A")), reported(1, NOT_READY, owner))
+            assertEquals(Entitlement.Pro(ProBasis.Grace(untilMs = now + 6 * DAY)), s.entitlement())
+            assertEquals("A", s.policy.record.owner)
+        }
+    }
+
+    @Test
+    fun `a revocation without an answer to go with it still resets another installation's history`() {
+        val s = run(Input.Hydrated(confirmedBy("A")), reported(1, REVOKED, "A"), reported(2, TEMPORARY, "B"))
+        assertEquals(Record(owner = "B"), s.policy.record)
+    }
+
+    @Test
+    fun `a history recovered for another installation than the live one is discarded`() {
+        var s = run(Input.Hydrated(Record(), readFailed = true), reported(1, TEMPORARY, "B"))
+        assertFalse(s.view().historyKnown) // B's own history may still be on disk
+
+        s = run(Input.HistoryRecovered(confirmedBy("A")), from = s)
+        assertEquals(Entitlement.Free(FreeBasis.NoHistory), s.entitlement())
+        assertTrue(s.view().historyKnown)
+        assertEquals(Record(owner = "B"), s.policy.record)
+    }
+
+    @Test
+    fun `a history recovered for the live installation applies`() {
+        val s = run(Input.Hydrated(Record(), readFailed = true), reported(1, TEMPORARY, "B"), Input.HistoryRecovered(confirmedBy("B")))
+        assertEquals(Entitlement.Pro(ProBasis.Grace(untilMs = now + 6 * DAY)), s.entitlement())
+        assertEquals("B", s.policy.record.owner)
+    }
+
+    // ---- requests ----
+
+    @Test
+    fun `a request is answered by the first attempt above its floor, success or failure`() {
+        for ((outcome, failure) in listOf(grants(SUBSCRIBER) to null, TEMPORARY to FailureKind.TEMPORARY)) {
+            var s = run(Input.Hydrated(Record()))
+            val asked = engine.reduce(s, Input.RefreshRequested(7), now)
+            assertEquals(listOf<Effect>(ServerEffect.DemandFresh(7)), asked.effects)
+            s = run(ServerInput.Demanded(7, floor = 3), reported(3, grants()), from = asked.state)
+
+            val answer = engine.reduce(s, reported(4, outcome), now)
+            val reply = answer.replies().single()
+            assertEquals(7, reply.requestId)
+            assertEquals(ServerReplyDetail(failure), reply.report.detail)
+            assertEquals(answer.state.view(), reply.report.view)
+        }
+    }
+
+    @Test
+    fun `a demand the source confirms after a newer attempt was applied is answered at once`() {
+        val s = run(Input.Hydrated(Record()), Input.RefreshRequested(7), reported(5, grants(SUBSCRIBER)))
+        val reply = engine.reduce(s, ServerInput.Demanded(7, floor = 4), now).replies().single()
+        assertEquals(ServerReplyDetail(null), reply.report.detail)
+        assertEquals(listOf(SUBSCRIBER), reply.report.confirmedProducts)
+    }
+
+    @Test
+    fun `a withdrawn request isn't answered`() {
+        val s = run(Input.Hydrated(Record()), Input.RefreshRequested(7), ServerInput.Demanded(7, 3), Input.RefreshCancelled(7))
+        assertEquals(emptyList(), engine.reduce(s, reported(4, grants(SUBSCRIBER)), now).replies())
+    }
+
+    @Test
+    fun `a demand without a waiter asks the source and answers nobody`() {
+        val step = engine.reduce(run(Input.Hydrated(Record())), ServerInput.Demand, now)
+        assertEquals(listOf<Effect>(ServerEffect.DemandFresh(null)), step.effects)
+    }
+
+    @Test
+    fun `requests before start are demanded at start, after the replay`() {
+        val s = run(Input.RefreshRequested(7), ServerInput.Demand, reported(1, grants(SUBSCRIBER)))
+        assertEquals(emptyList(), engine.reduce(s, Input.Foreground, now).effects)
+
+        val start = engine.reduce(s, Input.Hydrated(Record()), now)
+        assertEquals(
+            listOf(ServerEffect.Revalidate, ServerEffect.DemandFresh(7), ServerEffect.DemandFresh(null)),
+            start.effects.filterIsInstance<ServerEffect>(),
+        )
+        // The replay applied the early report in the same step; it started before the demand, so it answers nothing.
+        assertEquals(Entitlement.Pro(ProBasis.Confirmed(listOf(SUBSCRIBER))), start.state.entitlement())
+        assertEquals(emptyList(), start.replies())
+    }
+
+    @Test
+    fun `a source that throws on a demand fails the request at once`() {
+        val s = run(Input.Hydrated(Record()), Input.RefreshRequested(7))
+        val reply = engine.reduce(s, ServerInput.DemandFailed(7), now).replies().single()
+        assertEquals(ServerReplyDetail(FailureKind.TEMPORARY), reply.report.detail)
+    }
+}

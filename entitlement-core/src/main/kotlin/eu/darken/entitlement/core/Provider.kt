@@ -48,7 +48,12 @@ data class ProviderStatus(
  * A provider's report: an answer (or none: a status change only) and its status at that moment. The two must agree;
  * the engine checks it ([checkCoherent]).
  */
-data class ProviderUpdate(val answer: ProviderAnswer?, val status: ProviderStatus) {
+data class ProviderUpdate(
+    val answer: ProviderAnswer?,
+    val status: ProviderStatus,
+    /** Whom the answer is about (a server's installation); null for a provider whose history has no owner. See [Record.owner]. */
+    val owner: String? = null,
+) {
     fun checkCoherent() {
         when (answer) {
             ProviderAnswer.Absent -> check(status.liveProducts.isEmpty()) {

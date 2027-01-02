@@ -1,13 +1,14 @@
 # entitlement
 
 Pro entitlement for d4rken-org apps: one policy core that decides whether the user has Pro, a Google Play Billing
-provider with its purchase flow, and a FOSS provider for sponsor unlocks.
+provider with its purchase flow, a FOSS provider for sponsor unlocks, and a server provider for apps whose server
+decides Pro.
 
 ## Modules
 
 | Artifact | Platform | Contents |
 |---|---|---|
-| `entitlement-core` | JVM | Policy core, the store, display and decision APIs, the FOSS adapter, test fakes |
+| `entitlement-core` | JVM | Policy core, the store, display and decision APIs, the FOSS and server adapters, test fakes |
 | `entitlement-android` | Android | Main-process check, foreground re-checks, `FossEntitlements.create(context, ...)` |
 | `entitlement-play` | Android | Play Billing provider: connection, lookups, acknowledgements and their WorkManager safety net, purchase flow, DataStore record storage |
 
@@ -140,6 +141,37 @@ The app keeps its unlock record and plugs its codec in as a `FossRecordStore`:
 val entitlements = FossEntitlements.create(app, appScope, EntitlementConfig(products = emptyList()), hooks, recordStore)
 entitlements.persistUpgrade() // Created, AlreadyUnlocked or NotConfirmed
 ```
+
+## Server provider
+
+For an app whose server is the only Pro authority. The app keeps its HTTP client, session and request scheduling and
+implements `ServerSource`; the library never calls the network:
+
+```kotlin
+val entitlements = ServerEntitlements.create(
+    scope = appScope,
+    config = EntitlementConfig(
+        products = listOf(ProProduct("feeder", ProductType.SUBSCRIPTION), ProProduct("subscriber", ProductType.SUBSCRIPTION)),
+    ),
+    hooks = hooks,
+    source = source,          // revalidate(), demandFresh()
+    storage = storage,        // the history, with its owner
+)
+
+// In the source, once per finished attempt, in a finally:
+entitlements.report(ServerReport(attemptId, owner = installationId, ServerOutcome.Grants(listOf("subscriber"))))
+```
+
+- `attemptId` is allocated when an attempt starts and increases within the process; the newest attempt wins, whatever
+  order reports arrive in.
+- `owner` is the installation the request was made as. A report for another owner than the stored history's starts
+  an empty history, so a new installation gets no grace from an old one. A report without an owner keeps the stored history.
+- `Grants` with no configured product is Free and ends grace. `Failed(TEMPORARY)` and `Failed(NOT_READY)` withdraw the
+  live answer: grace applies for the configured window after the last confirmation. `Failed(REVOKED)` is Free at once
+  and stays so until a `Grants` report.
+- `demandFresh()` returns N such that every attempt with an id above N started after the call. `recheck()` waits for
+  that attempt; `demand()` asks for it without waiting. Both leave the attempt to the source, also when the caller
+  stops waiting.
 
 ## Tests in apps
 

@@ -31,6 +31,11 @@ data class Record(
     val verdict: Verdict = Verdict.None,
     val unconfirmedSince: Long = 0L,
     val everProAt: Long = 0L,
+    /**
+     * Whom this history is about, or null when it has none (Play, FOSS). An update for another owner replaces it with
+     * an empty record for that owner, so a new installation never gets grace from another one's confirmation.
+     */
+    val owner: String? = null,
 )
 
 /** What a confirmation is worth to the policy: which grace window follows it. */
@@ -156,7 +161,8 @@ class Policy(private val catalog: PolicyCatalog, private val source: Source) {
 
     private fun onUpdate(s: PolicyState, update: ProviderUpdate, now: Long, fx: MutableList<Effect>): PolicyState {
         var next = s.copy(status = update.status)
-        val answer = update.answer ?: return next
+        if (update.owner != null && update.owner != s.record.owner) next = next.copy(record = Record(owner = update.owner))
+        val answer = update.answer ?: return persistIfDirty(s, next, fx)
         next = when (answer) {
             is ProviderAnswer.Confirmed -> confirm(next, answer, now).copy(
                 lastOwnershipCheckAt = now,
@@ -189,6 +195,11 @@ class Policy(private val catalog: PolicyCatalog, private val source: Source) {
 
     private fun onHistoryRecovered(s: PolicyState, input: Input.HistoryRecovered, fx: MutableList<Effect>): PolicyState {
         if (!s.hydrationFailed) return s
+        // Another owner's history says nothing about the live one's: the history is known now, and it is what we have.
+        if (s.record.owner != null && input.record.owner != s.record.owner) {
+            val known = s.copy(hydrationFailed = false, storedClassPending = false)
+            return if (s.heldPartial) release(known, fx) else known
+        }
         // A verdict the provider gave in this process is newer than anything on disk; otherwise the recovered one applies.
         val fresh = s.record.verdict == Verdict.None
         var verdict = if (fresh) input.record.verdict else s.record.verdict
@@ -206,6 +217,7 @@ class Policy(private val catalog: PolicyCatalog, private val source: Source) {
                 verdict = verdict,
                 unconfirmedSince = if (fresh) input.record.unconfirmedSince else s.record.unconfirmedSince,
                 everProAt = maxOf(s.record.everProAt, input.record.everProAt),
+                owner = s.record.owner ?: input.record.owner,
             ),
         )
         return if (s.heldPartial) release(next.copy(heldPartial = true), fx) else persistIfDirty(s, next, fx)
