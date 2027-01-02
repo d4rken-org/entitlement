@@ -86,10 +86,7 @@ class EntitlementStore<S>(
 
     private val _knownEverProAt = MutableStateFlow<Long?>(null)
 
-    /**
-     * The last Pro confirmation ever on this install ([Record.everProAt]) as of the latest step, 0 for none. Null before
-     * the history is read, and while it is unreadable unless Pro was confirmed in this process.
-     */
+    /** [PolicyState.knownEverProAt] as of the latest step. */
     val knownEverProAt: StateFlow<Long?> = _knownEverProAt.asStateFlow()
 
     private val started = AtomicBoolean(false)
@@ -281,7 +278,7 @@ class EntitlementStore<S>(
         }
         _view.value = v
         tickJob?.cancel()
-        v.wakeAt?.let { at ->
+        (v.wakeAt ?: engine.graceStartsAt(state, now))?.let { at ->
             tickJob = scope.launch {
                 // Measured when the timer starts, so the owner's own latency doesn't delay the expiry.
                 val wait = try {

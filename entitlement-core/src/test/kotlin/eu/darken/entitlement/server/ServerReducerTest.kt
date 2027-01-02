@@ -280,9 +280,25 @@ class ServerReducerTest {
     }
 
     @Test
-    fun `a stored confirmation dated after now grants no grace`() {
+    fun `an owner back after another named one gets nothing from its unread history, as if it had been read`() {
+        val read = run(Input.Hydrated(confirmedBy("A")), reported(1, TEMPORARY, "B"), reported(2, TEMPORARY, "A"))
+        assertEquals(Entitlement.Free(FreeBasis.NoHistory), read.entitlement())
+
+        val s = run(Input.Hydrated(Record(), readFailed = true), reported(1, TEMPORARY, "B"))
+        val back = engine.reduce(s, reported(2, TEMPORARY, "A"), now)
+        assertEquals(listOf(Record(owner = "A")), back.effects.filterIsInstance<Effect.Persist>().map { it.record })
+        val recovered = run(Input.HistoryRecovered(confirmedBy("A")), from = back.state)
+        assertEquals(Entitlement.Free(FreeBasis.NoHistory), recovered.entitlement())
+    }
+
+    @Test
+    fun `a stored confirmation dated after now grants no grace, and no gate denies on it`() {
         val s = run(Input.Hydrated(confirmedBy("A", at = now + DAY)), reported(1, TEMPORARY, "A"))
         assertEquals(Entitlement.Free(FreeBasis.HistoryExpired), s.entitlement())
+        assertTrue(s.view().settled)
+        assertFalse(s.view().historyKnown)
+        // Expired the usual way, it is history.
+        assertTrue(run(Input.Hydrated(confirmedBy("A", at = now - 8 * DAY)), reported(1, TEMPORARY, "A")).view().historyKnown)
     }
 
     // ---- requests ----

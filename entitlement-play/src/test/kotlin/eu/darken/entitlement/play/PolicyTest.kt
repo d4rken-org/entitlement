@@ -55,6 +55,28 @@ class PolicyTest {
     }
 
     @Test
+    fun `only a confirmation that would still grant grace waits for its date`() {
+        with(Harness()) {
+            hydrate(confirmedAt(now + DAY))
+            assertFalse(view.historyKnown)
+            assertEquals(now + DAY, engine.graceStartsAt(engineState, now))
+        }
+        // No grace window at all: the date changes nothing.
+        with(Harness(config = CONFIG.copy(graceSubscriptionMs = 0L))) {
+            hydrate(confirmedAt(now + DAY))
+            assertTrue(view.historyKnown)
+            assertEquals(null, engine.graceStartsAt(engineState, now))
+        }
+        // BILLING_UNAVAILABLE decides.
+        with(Harness()) {
+            hydrate(confirmedAt(now + DAY))
+            feed(PlayInput.ConnectionLost(state.connId, BU))
+            assertEquals(Entitlement.Free(FreeBasis.Unavailable), entitlement)
+            assertEquals(null, engine.graceStartsAt(engineState, now))
+        }
+    }
+
+    @Test
     fun `without history every failure is free and settled`(): Unit = with(Harness()) {
         hydrate()
         up()
