@@ -43,6 +43,23 @@ class ViewTest {
     }
 
     @Test
+    fun `the last Pro confirmation is known once the history is read or Pro is confirmed here`() {
+        assertNull(PolicyState().knownEverProAt)
+        assertEquals(0L, hydrated.knownEverProAt)
+        val stored = policy.reduce(PolicyState(), Input.Hydrated(Record(everProAt = 5L)), now).state
+        assertEquals(5L, stored.knownEverProAt)
+
+        val unreadable = policy.reduce(PolicyState(), Input.Hydrated(Record(), readFailed = true), now).state
+        assertNull(unreadable.knownEverProAt)
+        val absent = ProviderUpdate(ProviderAnswer.Absent, ProviderStatus(settled = true))
+        assertNull(policy.reduce(unreadable, Input.Update(absent), now).state.knownEverProAt)
+        val confirmed = ProviderUpdate(ProviderAnswer.Confirmed(listOf(SUB_ID), true), ProviderStatus(liveProducts = listOf(SUB_ID)))
+        assertEquals(now, policy.reduce(unreadable, Input.Update(confirmed), now).state.knownEverProAt)
+        val recovered = policy.reduce(unreadable, Input.HistoryRecovered(Record(everProAt = 5L)), now).state
+        assertEquals(5L, recovered.knownEverProAt)
+    }
+
+    @Test
     fun `times the record doesn't have are null, not zero`() {
         val view = policy.derive(hydrated, now)
         assertNull(view.everProAtMs)

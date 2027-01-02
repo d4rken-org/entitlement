@@ -14,8 +14,12 @@ import eu.darken.entitlement.core.RecordStorage
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.plus
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlin.coroutines.CoroutineContext
 
 /** The Play flavor's parts, wired: the store with the Play adapter, its driver, the acknowledgements. */
@@ -71,24 +75,60 @@ internal class PlayStack(
         store.start()
         afterAppStart {
             ownScope.launch {
-                try {
-                    if (config.periodicAckSweep) scheduler.armPeriodicSweep() else scheduler.disarmPeriodicSweep()
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    diagnostics.log(LogPriority.WARN) { "setting up the periodic ack sweep failed: ${e::class.java.name}" }
-                }
+                store.knownEverProAt.collect { syncPeriodicSweep() }
             }
+        }
+    }
+
+    private val sweepLock = Mutex()
+
+    /** What this process last set the periodic sweep to; null before it set anything. Guarded by [sweepLock]. */
+    private var sweepArmed: Boolean? = null
+
+    /**
+     * Arms or cancels the periodic sweep to match the history as of now. A failure is logged and leaves [sweepArmed]
+     * as it was, so the next history change or worker run tries again.
+     */
+    private suspend fun syncPeriodicSweep() = sweepLock.withLock {
+        val wanted = periodicSweepWanted(config.periodicAckSweep, store.knownEverProAt.value, clock())
+        if (wanted == null || wanted == sweepArmed) return@withLock
+        try {
+            if (wanted) scheduler.armPeriodicSweep() else scheduler.disarmPeriodicSweep()
+            sweepArmed = wanted
+        } catch (e: CancellationException) {
+            currentCoroutineContext().ensureActive()
+            diagnostics.log(LogPriority.WARN) { "setting up the periodic ack sweep cancelled: ${e::class.java.name}" }
+        } catch (e: Exception) {
+            diagnostics.log(LogPriority.WARN) { "setting up the periodic ack sweep failed: ${e::class.java.name}" }
         }
     }
 
     /** The worker's sweep: COMPLETE only once every unacknowledged purchase of a fresh lookup was acknowledged. */
     suspend fun ensureAllAcknowledged(): AckSweepResult = acks.sweep { store.refresh(sweepRefreshTimeoutMs) }
 
-    /** One run of the app's ack worker. */
+    /**
+     * One run of the app's ack worker. Afterwards the periodic sweep is checked against the clock: the history's age
+     * changes without a store update, so a lapsed device cancels its sweep on the sweep's own run.
+     */
     suspend fun runAckWork(input: Data, runAttemptCount: Int): ListenableWorker.Result =
-        AckWork.run(input, runAttemptCount, clock) { ensureAllAcknowledged() }
+        AckWork.run(input, runAttemptCount, clock) { ensureAllAcknowledged() }.also { syncPeriodicSweep() }
 
     /** A connection setup, then a lookup that may have to wait for one already running. */
     private val sweepRefreshTimeoutMs = timings.setupMs + 2 * timings.queryMs
+
+    companion object {
+        /** How long after the last Pro confirmation the periodic sweep stays armed. */
+        const val PERIODIC_SWEEP_HISTORY_MS = 90 * EntitlementConfig.DAY_MS
+
+        /**
+         * Whether the periodic sweep should be armed, given the last Pro confirmation ever ([everProAt], 0 for none).
+         * Null leaves it as it is: an unknown history is not "no history". Opting out cancels regardless.
+         */
+        fun periodicSweepWanted(enabled: Boolean, everProAt: Long?, now: Long): Boolean? = when {
+            !enabled -> false
+            everProAt == null -> null
+            everProAt == 0L -> false
+            else -> now - everProAt <= PERIODIC_SWEEP_HISTORY_MS
+        }
+    }
 }

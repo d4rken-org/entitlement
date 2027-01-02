@@ -94,7 +94,18 @@ data class PolicyState(
      * stored one-time class, so it isn't written until the history is read, given up on, or superseded.
      */
     val heldPartial: Boolean = false,
-)
+) {
+    /**
+     * [Record.everProAt] once it is known, 0 for none. Null before the history is read, and while it is unreadable
+     * unless Pro was confirmed in this process: that confirmation is newer than anything stored.
+     */
+    val knownEverProAt: Long?
+        get() = when {
+            !hydrated -> null
+            hydrationFailed && record.everProAt == 0L -> null
+            else -> record.everProAt
+        }
+}
 
 /**
  * The Pro rules, once, for every provider: history, grace windows, "a complete no-purchase ends grace",

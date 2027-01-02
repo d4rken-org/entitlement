@@ -4,6 +4,8 @@ import eu.darken.entitlement.*
 import eu.darken.entitlement.core.*
 import eu.darken.entitlement.ProductType.ONE_TIME
 import eu.darken.entitlement.ProductType.SUBSCRIPTION
+import androidx.work.Data
+import androidx.work.ListenableWorker
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -28,12 +30,16 @@ class AckTest {
     private val base = 100 * DAY
     private val unacked = owned(SUB_ID, acknowledged = false, purchaseTime = base - 60_000L)
 
+    /** Added to the test clock: lets the wall clock move on by days without running the store's hourly ticks. */
+    private var skew = 0L
+
     private fun TestScope.stack(
         port: FakePort,
         scheduler: FakeScheduler = FakeScheduler(),
         hooks: TestHooks = TestHooks(),
         config: EntitlementConfig = CONFIG,
-    ) = playStack(backgroundScope, config, port, FakeStorage(), { base + testScheduler.currentTime }, hooks, EmptyCoroutineContext, scheduler)
+        storage: FakeStorage = FakeStorage(),
+    ) = playStack(backgroundScope, config, port, storage, { base + testScheduler.currentTime + skew }, hooks, EmptyCoroutineContext, scheduler)
         .also {
             it.start()
             runCurrent()
@@ -566,24 +572,133 @@ class AckTest {
 
     // ---- the periodic sweep ----
 
-    @Test
-    fun `the periodic sweep is armed at start by default, and a failure to arm is contained`() = runTest {
-        val on = FakeScheduler()
-        stack(portWith(), on, config = EntitlementConfig(CONFIG.products))
-        assertEquals(1, on.periodic)
-        assertEquals(0, on.disarmed)
+    private val periodicRun = Data.Builder().putString(AckWork.KEY_MODE, AckWork.MODE_PERIODIC).build()
 
-        val broken = FakeScheduler().apply { fail = IllegalStateException("WorkManager broken") }
-        val stack = stack(portWith(), broken, config = CONFIG.copy(periodicAckSweep = true))
-        assertEquals(1, broken.periodic)
-        assertEquals(Entitlement.Free(FreeBasis.NoHistory), stack.store.views.value.entitlement)
+    private fun proHistory(everProAt: Long) = FakeStorage(Record(everProAt = everProAt))
+
+    @Test
+    fun `the periodic sweep is armed by default while the last Pro confirmation is at most 90 days old`() = runTest {
+        val scheduler = FakeScheduler()
+        stack(portWith(), scheduler, config = EntitlementConfig(CONFIG.products), storage = proHistory(base - 90 * DAY))
+        assertEquals(1, scheduler.periodic)
+        assertEquals(0, scheduler.disarmed)
     }
 
     @Test
-    fun `an app that opts out of the periodic sweep disarms it at start`() = runTest {
-        val off = FakeScheduler()
-        stack(portWith(), off, config = CONFIG.copy(periodicAckSweep = false))
-        assertEquals(0, off.periodic)
-        assertEquals(1, off.disarmed)
+    fun `without Pro history the periodic sweep isn't armed`() = runTest {
+        val scheduler = FakeScheduler()
+        stack(portWith(), scheduler)
+        assertEquals(0, scheduler.periodic)
+    }
+
+    @Test
+    fun `the periodic sweep stays armed through a complete no-purchase`() = runTest {
+        val scheduler = FakeScheduler()
+        val port = portWith()
+        val stack = stack(port, scheduler, storage = proHistory(base - DAY))
+        port.up()
+        runCurrent()
+        assertEquals(Entitlement.Free(FreeBasis.ConfirmedAbsent), stack.store.views.value.entitlement)
+        assertEquals(1, scheduler.periodic)
+        assertEquals(0, scheduler.disarmed)
+    }
+
+    @Test
+    fun `a last Pro confirmation older than 90 days cancels the periodic sweep at start`() = runTest {
+        val scheduler = FakeScheduler()
+        stack(portWith(), scheduler, storage = proHistory(base - 90 * DAY - 1))
+        assertEquals(0, scheduler.periodic)
+        assertEquals(1, scheduler.disarmed)
+    }
+
+    @Test
+    fun `a device whose history passes 90 days cancels the periodic sweep on the sweep's own run`() = runTest {
+        val scheduler = FakeScheduler()
+        val port = portWith()
+        val stack = stack(port, scheduler, storage = proHistory(base - 89 * DAY))
+        port.up()
+        runCurrent()
+        assertEquals(1, scheduler.periodic)
+
+        skew = 2 * DAY
+        assertEquals(ListenableWorker.Result.success(), stack.runAckWork(periodicRun, 0))
+        assertEquals(1, scheduler.disarmed)
+    }
+
+    @Test
+    fun `a renewed confirmation keeps the periodic sweep armed past the old history's 90 days`() = runTest {
+        val scheduler = FakeScheduler()
+        val port = portWith(owned(SUB_ID))
+        val stack = stack(port, scheduler, storage = proHistory(base - 89 * DAY))
+        port.up()
+        runCurrent()
+
+        skew = 2 * DAY
+        stack.runAckWork(periodicRun, 0)
+        assertEquals(1, scheduler.periodic)
+        assertEquals(0, scheduler.disarmed)
+    }
+
+    @Test
+    fun `a cleared record cancels the periodic sweep an earlier start armed`() = runTest {
+        val scheduler = FakeScheduler()
+        stack(portWith(), scheduler, storage = proHistory(base - DAY))
+        assertEquals(1, scheduler.periodic)
+
+        stack(portWith(), scheduler, storage = FakeStorage())
+        assertEquals(1, scheduler.disarmed)
+    }
+
+    @Test
+    fun `while the history is unreadable the periodic sweep is left as it is`() = runTest {
+        val scheduler = FakeScheduler()
+        val port = portWith()
+        // Failing writes keep the stored history for the retried read, as a storage that can't be read may do.
+        stack(port, scheduler, storage = proHistory(base - DAY).apply { failedReads = 1; failWrites = true })
+        port.up()
+        runCurrent()
+        // Play's "no purchase" doesn't say whether the unreadable history holds a recent confirmation.
+        assertEquals(0, scheduler.periodic)
+        assertEquals(0, scheduler.disarmed)
+
+        advanceTimeBy(5_001L)
+        runCurrent()
+        assertEquals(1, scheduler.periodic)
+        assertEquals(0, scheduler.disarmed)
+    }
+
+    @Test
+    fun `a failure to arm the periodic sweep is contained and retried at the next run`() = runTest {
+        val hooks = TestHooks()
+        val scheduler = FakeScheduler().apply { fail = IllegalStateException("WorkManager broken") }
+        val stack = stack(portWith(), scheduler, hooks, storage = proHistory(base - DAY))
+        assertEquals(1, scheduler.periodic)
+        assertEquals(Entitlement.Free(FreeBasis.NoHistory), stack.store.views.value.entitlement)
+        assertTrue(hooks.logs.any { (priority, message) ->
+            priority == LogPriority.WARN && message == "setting up the periodic ack sweep failed: java.lang.IllegalStateException"
+        })
+
+        scheduler.fail = null
+        stack.runAckWork(periodicRun, 0)
+        assertEquals(2, scheduler.periodic)
+    }
+
+    @Test
+    fun `an app that opts out cancels the periodic sweep at start, whatever the history`() = runTest {
+        val scheduler = FakeScheduler()
+        stack(portWith(), scheduler, config = CONFIG.copy(periodicAckSweep = false), storage = FakeStorage().apply { failedReads = 9 })
+        assertEquals(0, scheduler.periodic)
+        assertEquals(1, scheduler.disarmed)
+    }
+
+    @Test
+    fun `the 90 days are measured from the last Pro confirmation`() {
+        val now = 1_000 * DAY
+        assertEquals(null, PlayStack.periodicSweepWanted(true, null, now))
+        assertEquals(false, PlayStack.periodicSweepWanted(true, 0L, now))
+        assertEquals(true, PlayStack.periodicSweepWanted(true, now - 90 * DAY, now))
+        assertEquals(false, PlayStack.periodicSweepWanted(true, now - 90 * DAY - 1, now))
+        assertEquals(false, PlayStack.periodicSweepWanted(false, now, now))
+        assertEquals(false, PlayStack.periodicSweepWanted(false, null, now))
     }
 }

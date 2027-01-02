@@ -11,9 +11,10 @@ data class EntitlementConfig(
     /** How long [ProDisplay.firstFrame] waits for the local history read. */
     val firstFrameTimeoutMs: Long = 500L,
     /**
-     * Play flavor: also schedule a best-effort sweep for unacknowledged purchases at a 12-hour interval, since the user
-     * may not open the app within Play's 3-day acknowledgement window after a purchase made outside the app. `false`
-     * opts out and cancels an existing sweep at the next start.
+     * Play flavor: while the last Pro confirmation on this install is at most 90 days old, also schedule a best-effort
+     * sweep for unacknowledged purchases at a 12-hour interval. A recent buyer may buy again outside the app and not
+     * open it within Play's 3-day acknowledgement window. `false` opts out and cancels an existing sweep at the next
+     * start.
      */
     val periodicAckSweep: Boolean = true,
 ) {
