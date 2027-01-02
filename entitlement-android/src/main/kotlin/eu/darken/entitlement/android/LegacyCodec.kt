@@ -20,11 +20,11 @@ internal data class LegacyKeys(
  * Those versions read Pro history as `lastProAt > 0 && lastAbsentAt < lastProAt`, with the window from `lastProSku`
  * (reimplemented in LegacyApp, test sources). The encoder keeps that comparison equal to the verdict whatever the clock did:
  *
- * | verdict          | lastProAt / lastProSku | lastAbsentAt                          |
- * |------------------|------------------------|---------------------------------------|
- * | Confirmed(t, id) | t / id                 | unchanged if < t, else t - 1          |
- * | Absent(t)        | unchanged              | max(t, lastProAt), never below before |
- * | None             | unchanged              | unchanged                             |
+ * | verdict          | lastProAt / lastProSku                | lastAbsentAt                          |
+ * |------------------|---------------------------------------|---------------------------------------|
+ * | Confirmed(t, id) | t / id                                | unchanged if < t, else t - 1          |
+ * | Absent(t)        | kept (at most t if t > 0) / unchanged | max(t, lastProAt), never below before |
+ * | None             | unchanged                             | unchanged                             |
  *
  * lastProAt survives an absence on purpose: it is the "this install once confirmed Pro" bit (`everProAt`).
  *
@@ -54,8 +54,16 @@ internal object LegacyCodec {
                 lastAbsentAt = if (previous.lastAbsentAt < v.at) previous.lastAbsentAt else v.at - 1,
             )
             is Verdict.Absent -> {
-                // The record's own history counts too: a confirmation whose write was conflated away still reaches disk.
-                val everPro = maxOf(previous.lastProAt, record.everProAt)
+                // The stored date survives for a record that never read it, and the record's own reaches disk when its
+                // confirmation's write was conflated away. A date after the absence itself (a clock set back, a
+                // restored or edited file) would otherwise outlive every later write: the latest one not after it
+                // counts, and if there are only later ones, the absence's time keeps the bit. E.g. stored now + 1 day,
+                // record now - 1 hour, absence now: now - 1 hour. Stored now + 1 day, record 0: now. A clock reading 0
+                // or less dates nothing, so then the latest date counts.
+                val dates = listOf(previous.lastProAt, record.everProAt).filter { it > 0L }
+                val everPro = dates.filter { it <= v.at }.maxOrNull()
+                    ?: dates.maxOrNull()?.let { if (v.at > 0L) v.at else it }
+                    ?: 0L
                 base.copy(
                     lastProAt = everPro,
                     lastAbsentAt = maxOf(v.at, everPro, previous.lastAbsentAt),

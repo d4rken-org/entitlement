@@ -74,6 +74,31 @@ class LegacyCodecTest {
     }
 
     @Test
+    fun `an absence never keeps a confirmation date after its own time`() {
+        val tomorrow = LegacyCodec.encode(Record(Verdict.Confirmed(now + DAY, SUB_ID)), LegacyKeys())
+        // stored, record's everProAt -> lastProAt after Absent(now)
+        val cases = listOf(
+            tomorrow to (now - DAY) to (now - DAY),
+            tomorrow to 0L to now,
+            tomorrow to (now + 2 * DAY) to now,
+            LegacyKeys() to (now + DAY) to now,
+            LegacyKeys() to 0L to 0L,
+            LegacyCodec.encode(Record(Verdict.Confirmed(now, SUB_ID)), LegacyKeys()) to 0L to now,
+        )
+        for ((input, expected) in cases) {
+            val (stored, everProAt) = input
+            val keys = LegacyCodec.encode(Record(Verdict.Absent(now), everProAt = everProAt), stored)
+            assertEquals(expected, keys.lastProAt, "stored ${stored.lastProAt}, record $everProAt")
+            assertIs<Verdict.Absent>(LegacyCodec.decode(keys).verdict)
+            assertEquals(false, LegacyApp.grace(keys, now))
+        }
+        // A clock reading 0 dates nothing: the bit stays, and so does the absence.
+        val zeroClock = LegacyCodec.encode(Record(Verdict.Absent(0L)), tomorrow)
+        assertEquals(now + DAY, zeroClock.lastProAt)
+        assertIs<Verdict.Absent>(LegacyCodec.decode(zeroClock).verdict)
+    }
+
+    @Test
     fun `the owner round-trips, and a new owner's record starts from no keys`() {
         val a = LegacyCodec.encode(Record(Verdict.Confirmed(now - DAY, SUB_ID), everProAt = now - DAY, owner = "a"), LegacyKeys())
         assertEquals("a", LegacyCodec.decode(a).owner)
