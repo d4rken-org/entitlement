@@ -70,7 +70,7 @@ internal class ServerReducer(private val productIds: Set<String>) : ProviderRedu
         Input.Foreground -> ProviderStep(state, effects = if (state.started) listOf(ServerEffect.Revalidate) else emptyList())
         is ServerInput.Reported -> when {
             state.started -> apply(state, input.report)
-            // Replay would drop it anyway.
+            // Not newer than the last early report: the replay would drop it.
             state.early.lastOrNull()?.let { input.report.attemptId <= it.attemptId } == true -> ProviderStep(state)
             else -> ProviderStep(state.copy(early = state.early + input.report))
         }
@@ -78,14 +78,16 @@ internal class ServerReducer(private val productIds: Set<String>) : ProviderRedu
         is Input.RefreshRequested -> request(state, input.requestId)
         is Input.RefreshCancelled -> ProviderStep(
             state.copy(
-                queued = state.queued - input.requestId,
+                // Only the wait ends: a request not yet demanded is still demanded at start.
+                queued = state.queued.map { if (it == input.requestId) null else it },
                 demanding = state.demanding - input.requestId,
                 waiters = state.waiters - input.requestId,
             ),
         )
         is ServerInput.Demanded -> when {
             input.requestId !in state.demanding -> ProviderStep(state)
-            // An attempt above the floor was already applied: it started after the demand.
+            // An attempt above the floor was already applied: it started after the demand. The newest applied attempt
+            // answers, which is the first one above the floor unless two finished before the source's floor came back.
             state.lastAttempt != null && state.lastAttempt > input.floor -> ProviderStep(
                 state.copy(demanding = state.demanding - input.requestId),
                 replies = listOf(reply(input.requestId, state.lastFailure, state.status)),
@@ -174,11 +176,15 @@ internal class ServerReducer(private val productIds: Set<String>) : ProviderRedu
             status = status,
             waiters = state.waiters - answered,
         )
-        return ProviderStep(
-            next,
-            updates = listOf(ProviderUpdate(answer, status, owner = report.owner)),
-            replies = answered.map { reply(it, failure, status) },
-        )
+        val update = ProviderUpdate(answer, status, owner = report.owner)
+        // Revocation ends the stored grace too, as a complete Free answer would, so a restart doesn't revive it before
+        // the source reports the revocation again.
+        val updates = if (answer == ProviderAnswer.Unavailable) {
+            listOf(ProviderUpdate(ProviderAnswer.Absent, ProviderStatus(liveAbsent = true, settled = true), report.owner), update)
+        } else {
+            listOf(update)
+        }
+        return ProviderStep(next, updates = updates, replies = answered.map { reply(it, failure, status) })
     }
 
     private fun reply(requestId: Long, failure: FailureKind?, status: ProviderStatus) = ProviderReply(
@@ -191,7 +197,11 @@ internal class ServerReducer(private val productIds: Set<String>) : ProviderRedu
         detail = ServerReplyDetail(failure),
     )
 
-    override fun recover(state: ServerState, now: Long) = ProviderStep(state)
+    /** The input that threw may have been the report a waiter needed: fail every open request rather than leave it. */
+    override fun recover(state: ServerState, now: Long) = ProviderStep(
+        state.copy(waiters = emptyMap(), demanding = emptySet()),
+        replies = (state.waiters.keys + state.demanding).map { reply(it, FailureKind.TEMPORARY, state.status) },
+    )
 
     override fun status(state: ServerState) = state.status
 }

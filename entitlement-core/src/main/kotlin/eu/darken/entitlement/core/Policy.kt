@@ -32,8 +32,8 @@ data class Record(
     val unconfirmedSince: Long = 0L,
     val everProAt: Long = 0L,
     /**
-     * Whom this history is about, or null when it has none (Play, FOSS). An update for another owner replaces it with
-     * an empty record for that owner, so a new installation never gets grace from another one's confirmation.
+     * Whom this history is about, or null for a provider whose history has none. An update for another owner replaces
+     * it with an empty record for that owner, so a new installation gets no grace from another one's confirmation.
      */
     val owner: String? = null,
 )
@@ -160,9 +160,16 @@ class Policy(private val catalog: PolicyCatalog, private val source: Source) {
     }
 
     private fun onUpdate(s: PolicyState, update: ProviderUpdate, now: Long, fx: MutableList<Effect>): PolicyState {
+        var before = s
         var next = s.copy(status = update.status)
-        if (update.owner != null && update.owner != s.record.owner) next = next.copy(record = Record(owner = update.owner))
-        val answer = update.answer ?: return persistIfDirty(s, next, fx)
+        if (update.owner != null && update.owner != s.record.owner) {
+            val reset = Record(owner = update.owner)
+            // Unread history that nothing in this process replaced may be this owner's own: the placeholder takes the
+            // owner without a write, so the retried read still finds it.
+            if (s.hydrationFailed && s.record.verdict == Verdict.None) before = s.copy(record = reset)
+            next = next.copy(record = reset, lastOwnershipCheckAt = 0L)
+        }
+        val answer = update.answer ?: return persistIfDirty(before, next, fx)
         next = when (answer) {
             is ProviderAnswer.Confirmed -> confirm(next, answer, now).copy(
                 lastOwnershipCheckAt = now,
@@ -181,7 +188,7 @@ class Policy(private val catalog: PolicyCatalog, private val source: Source) {
             ProviderAnswer.TemporaryFailure, ProviderAnswer.Unavailable ->
                 if (update.status.liveProducts.isEmpty()) noteUnconfirmed(next, now) else next
         }
-        next = persistIfDirty(s, next, fx)
+        next = persistIfDirty(before, next, fx)
         return recordProState(next, now, fx, completeAbsence = answer == ProviderAnswer.Absent)
     }
 
@@ -195,7 +202,7 @@ class Policy(private val catalog: PolicyCatalog, private val source: Source) {
 
     private fun onHistoryRecovered(s: PolicyState, input: Input.HistoryRecovered, fx: MutableList<Effect>): PolicyState {
         if (!s.hydrationFailed) return s
-        // Another owner's history says nothing about the live one's: the history is known now, and it is what we have.
+        // Installation A's history read back while B reports: B's history is what is in memory, and it is known now.
         if (s.record.owner != null && input.record.owner != s.record.owner) {
             val known = s.copy(hydrationFailed = false, storedClassPending = false)
             return if (s.heldPartial) release(known, fx) else known
