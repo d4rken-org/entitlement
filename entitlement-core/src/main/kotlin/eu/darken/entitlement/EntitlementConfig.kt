@@ -11,10 +11,9 @@ data class EntitlementConfig(
     /** How long [ProDisplay.firstFrame] waits for the local history read. */
     val firstFrameTimeoutMs: Long = 500L,
     /**
-     * Play flavor: also sweep for unacknowledged purchases every 12 hours. A purchase made outside the app (e.g. a
-     * resubscribe in the Play Store) is refunded if it isn't acknowledged within 3 days (Play Billing docs, "Process
-     * purchases"), and the user may not open the app in that time. `false` opts out; the next start then cancels a sweep
-     * an earlier start armed.
+     * Play flavor: also schedule a best-effort sweep for unacknowledged purchases at a 12-hour interval, since the user
+     * may not open the app within Play's 3-day acknowledgement window after a purchase made outside the app. `false`
+     * opts out and cancels an existing sweep at the next start.
      */
     val periodicAckSweep: Boolean = true,
 ) {
