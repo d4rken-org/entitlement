@@ -99,7 +99,7 @@ data class PolicyState(
      * [Record.everProAt] once it is known, 0 for none. Null before the history is read, and while it is unreadable
      * unless Pro was confirmed in this process: that confirmation is newer than anything stored.
      */
-    val knownEverProAt: Long?
+    internal val knownEverProAt: Long?
         get() = when {
             !hydrated -> null
             hydrationFailed && record.everProAt == 0L -> null
