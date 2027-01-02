@@ -75,9 +75,9 @@ class RecordDataStoreTest {
         scope: CoroutineScope,
         migrations: List<DataMigration<Preferences>> = emptyList(),
         clock: () -> Long = { now },
-        prefix: String = PLAY_PREFIX,
+        format: RecordFile = PLAY_FILE,
     ): DataStoreRecordStorage {
-        val keys = StoredKeys(prefix, owned = prefix != PLAY_PREFIX)
+        val keys = StoredKeys(format.keyPrefix, format.owned)
         return DataStoreRecordStorage(recordDataStore({ file }, keys, migrations, hooks, clock, scope), scope, keys)
     }
 
@@ -86,12 +86,12 @@ class RecordDataStoreTest {
         file: File,
         migrations: List<DataMigration<Preferences>> = emptyList(),
         clock: () -> Long = { now },
-        prefix: String = PLAY_PREFIX,
+        format: RecordFile = PLAY_FILE,
         block: suspend (DataStoreRecordStorage) -> T,
     ): T {
         val job = SupervisorJob()
         return try {
-            block(storage(file, CoroutineScope(Dispatchers.IO + job), migrations, clock, prefix))
+            block(storage(file, CoroutineScope(Dispatchers.IO + job), migrations, clock, format))
         } finally {
             job.cancelAndJoin()
         }
@@ -470,10 +470,9 @@ class RecordDataStoreTest {
 
     @Test
     fun `the server's history and owner live under its own keys, and a Play file's keys mean nothing to it`() = io {
-        val server = RecordFile.SERVER.keyPrefix
         val f = file(RecordFile.SERVER.name)
         val record = Record(Verdict.Confirmed(now, "subscriber"), everProAt = now, owner = "installation-a")
-        library(f, prefix = server) {
+        library(f, format = RecordFile.SERVER) {
             it.write(record)
             assertEquals(record, it.read())
         }
@@ -486,7 +485,7 @@ class RecordDataStoreTest {
 
         val playHistory = file("restored")
         oldApp(playHistory) { LegacyApp.confirm(it, SUB_ID, now - DAY) }
-        assertEquals(Record(), library(playHistory, prefix = server) { it.read() })
+        assertEquals(Record(), library(playHistory, format = RecordFile.SERVER) { it.read() })
     }
 
     @Test
@@ -497,13 +496,13 @@ class RecordDataStoreTest {
     @Test
     fun `a corrupt server file gets the server's recovery marker`() = io {
         val f = file(RecordFile.SERVER.name).apply { writeBytes(byteArrayOf(-1, -1, -1, -1, -1)) }
-        library(f, clock = { 1_234L }, prefix = RecordFile.SERVER.keyPrefix) {
+        library(f, clock = { 1_234L }, format = RecordFile.SERVER) {
             assertEquals(Record(), it.read())
             assertEquals(1_234L, it.recoveredAt())
             it.write(Record(Verdict.Confirmed(now, "subscriber"), everProAt = now, owner = "installation-a"))
         }
         oldApp(f) { assertEquals(1_234L, it.data.first()[longPreferencesKey("server.cache.recoveredAt")]) }
-        assertEquals("installation-a", library(f, prefix = RecordFile.SERVER.keyPrefix) { it.read() }.owner)
+        assertEquals("installation-a", library(f, format = RecordFile.SERVER) { it.read() }.owner)
     }
 
     @Test
@@ -559,7 +558,7 @@ class RecordDataStoreTest {
     @Test
     fun `a new owner's record keeps nothing of the previous owner's history`() = io {
         val f = file(RecordFile.SERVER.name)
-        library(f, prefix = RecordFile.SERVER.keyPrefix) {
+        library(f, format = RecordFile.SERVER) {
             it.write(Record(Verdict.Confirmed(now - DAY, "subscriber"), everProAt = now - DAY, owner = "installation-a"))
             it.write(Record(owner = "installation-b"))
             assertEquals(Record(owner = "installation-b"), it.read())
@@ -567,10 +566,19 @@ class RecordDataStoreTest {
     }
 
     @Test
+    fun `a server file under another name keeps the owner like the default one`() = io {
+        val custom = RecordFile.SERVER.copy(name = "custom_server")
+        val record = Record(Verdict.Confirmed(now, "subscriber"), everProAt = now, owner = "installation-a")
+        val f = file(custom.name)
+        library(f, format = custom) { it.write(record) }
+        assertEquals(record, library(f, format = custom) { it.read() })
+    }
+
+    @Test
     fun `an owner's reset whose earlier write never landed leaves no older confirmation behind`() = io {
         // A confirmed, then reset to B (that write conflated away), then reset back to A: only the last write lands.
         val f = file(RecordFile.SERVER.name)
-        library(f, prefix = RecordFile.SERVER.keyPrefix) {
+        library(f, format = RecordFile.SERVER) {
             it.write(Record(Verdict.Confirmed(now - DAY, "subscriber"), everProAt = now - DAY, owner = "installation-a"))
             it.write(Record(owner = "installation-a"))
             assertEquals(Record(owner = "installation-a"), it.read())
@@ -580,7 +588,7 @@ class RecordDataStoreTest {
     @Test
     fun `a record without an owner adds to the stored owner's history`() = io {
         val f = file(RecordFile.SERVER.name)
-        library(f, prefix = RecordFile.SERVER.keyPrefix) {
+        library(f, format = RecordFile.SERVER) {
             it.write(Record(Verdict.Confirmed(now - DAY, "subscriber"), everProAt = now - DAY, owner = "installation-a"))
             it.write(Record(Verdict.Absent(now)))
             assertEquals(Record(Verdict.Absent(now), everProAt = now - DAY, owner = "installation-a"), it.read())
@@ -596,7 +604,7 @@ class RecordDataStoreTest {
                 prefs[longPreferencesKey("server.cache.owner")] = 3L
             }
         }
-        library(f, prefix = RecordFile.SERVER.keyPrefix) {
+        library(f, format = RecordFile.SERVER) {
             assertFailsWith<IOException> { it.read() }
             it.write(Record(owner = "installation-b"))
             assertEquals(Record(owner = "installation-b"), it.read())
@@ -610,6 +618,7 @@ class RecordDataStoreTest {
         assertSame(first, opener.obtain(PLAY_FILE) { error("opened twice") })
         assertFailsWith<IllegalArgumentException> { opener.obtain(PLAY_FILE.copy(sharedPrefsMigration = true)) { Any() } }
         assertFailsWith<IllegalArgumentException> { opener.obtain(PLAY_FILE.copy(keyPrefix = RecordFile.SERVER.keyPrefix)) { Any() } }
+        assertFailsWith<IllegalArgumentException> { opener.obtain(PLAY_FILE.copy(owned = true)) { Any() } }
         val other = opener.obtain(RecordFile.SERVER) { Any() }
         assertTrue(other !== first)
     }
