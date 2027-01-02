@@ -105,9 +105,9 @@ result), `restore()`, `purchaseOutcomes` for how a sheet ended without a purchas
 while a launch runs, or while the library silently restores a product Play called already owned after the sheet
 opened. Errors arrive as `BillingFailure`; the app maps them to its own messages.
 
-`PurchaseOutcome.Kind.PaymentDeclined` means Play couldn't charge the payment method and has already told the user
-(for a declined card, its own "Declined" sheet). It isn't a `BillingFailure`: billing works here, and the app needn't
-add an error of its own.
+`PurchaseOutcome.Kind.PaymentDeclined` is BILLING_UNAVAILABLE ending a purchase attempt. It isn't a `BillingFailure`
+and doesn't mark billing unavailable. Play may already have told the user, as with its "Declined" sheet for a declined
+card.
 
 A `RestoreResult.Inconclusive` with `partial = true` means the lookup replied and some product type answered without a
 Pro purchase while another failed with `cause`. It's `false` when nothing answered, or when the call's own deadline ran

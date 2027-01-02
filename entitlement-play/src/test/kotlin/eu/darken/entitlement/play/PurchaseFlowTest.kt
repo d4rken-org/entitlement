@@ -344,6 +344,14 @@ class PurchaseFlowTest {
     }
 
     @Test
+    fun `a check whose lookup says BILLING_UNAVAILABLE can't verify because billing is unavailable`() = runTest {
+        val s = setup()
+        s.edge.answers[ONE_TIME] = { BU to emptyList() }
+        s.edge.answers[SUBSCRIPTION] = { PlayResult.OK to emptyList() }
+        assertEquals(PurchaseCheck.CouldNotVerify(BillingFailure.Unavailable), s.billing.purchaseStatus(sub))
+    }
+
+    @Test
     fun `purchase status checks against a lookup that starts after the call`() = runTest {
         val s = setup()
         s.edge.answers[SUBSCRIPTION] = { PlayResult.OK to listOf(owned(SUB_ID)) }
