@@ -219,10 +219,10 @@ class PlayBillingTest {
         )
         stack.start()
         runCurrent()
-        assertEquals(0, scheduler.disarmed)
+        assertEquals(0, scheduler.periodic)
         posted!!.invoke()
         runCurrent()
-        assertEquals(1, scheduler.disarmed)
+        assertEquals(1, scheduler.periodic)
     }
 
     @Test

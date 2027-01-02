@@ -567,15 +567,23 @@ class AckTest {
     // ---- the periodic sweep ----
 
     @Test
-    fun `the periodic sweep is armed at start only when configured, and a failure to arm is contained`() = runTest {
-        val off = FakeScheduler()
-        stack(portWith(), off)
-        assertEquals(0, off.periodic)
-        assertEquals(1, off.disarmed) // a sweep an earlier version armed stops
-
-        val on = FakeScheduler().apply { fail = IllegalStateException("WorkManager broken") }
-        val stack = stack(portWith(), on, config = CONFIG.copy(periodicAckSweep = true))
+    fun `the periodic sweep is armed at start by default, and a failure to arm is contained`() = runTest {
+        val on = FakeScheduler()
+        stack(portWith(), on, config = EntitlementConfig(CONFIG.products))
         assertEquals(1, on.periodic)
+        assertEquals(0, on.disarmed)
+
+        val broken = FakeScheduler().apply { fail = IllegalStateException("WorkManager broken") }
+        val stack = stack(portWith(), broken)
+        assertEquals(1, broken.periodic)
         assertEquals(Entitlement.Free(FreeBasis.NoHistory), stack.store.views.value.entitlement)
+    }
+
+    @Test
+    fun `an app that opts out of the periodic sweep cancels one an earlier start armed`() = runTest {
+        val off = FakeScheduler()
+        stack(portWith(), off, config = CONFIG.copy(periodicAckSweep = false))
+        assertEquals(0, off.periodic)
+        assertEquals(1, off.disarmed)
     }
 }
