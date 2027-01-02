@@ -69,6 +69,12 @@ Its `doWork()` delegates:
 override suspend fun doWork(): Result = billing.runAckWork(inputData, runAttemptCount)
 ```
 
+The library also runs the worker every 12 hours, for purchases made outside the app (e.g. a resubscribe in the Play
+Store). Play refunds a purchase that isn't acknowledged within 3 days
+([Notify Google the purchase was processed](https://developer.android.com/google/play/billing/integrate#notifying-google)),
+and the user may not open the app in that time. `periodicAckSweep = false` in `EntitlementConfig` turns this off; the
+next start cancels the sweep.
+
 An app that sets its own WorkManager configuration (e.g. for a worker factory) implements `Configuration.Provider` and
 removes WorkManager's default initializer from its manifest, or the configuration doesn't take effect
 ([Custom WorkManager configuration](https://developer.android.com/develop/background-work/background-tasks/persistent/configuration/custom-configuration)).
