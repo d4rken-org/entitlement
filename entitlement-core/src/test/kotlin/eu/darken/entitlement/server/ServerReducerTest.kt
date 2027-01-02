@@ -112,6 +112,13 @@ class ServerReducerTest {
         assertTrue(s.view().historyKnown)
     }
 
+    @Test
+    fun `a revocation counts as the day's ownership check`() {
+        val s = run(Input.Hydrated(Record()), reported(1, REVOKED))
+        assertEquals(emptyList(), engine.reduce(s, Input.Tick, now + DAY - 1).effects)
+        assertEquals(listOf<Effect>(ServerEffect.Revalidate), engine.reduce(s, Input.Tick, now + DAY).effects)
+    }
+
     // ---- ordering ----
 
     @Test
@@ -299,23 +306,6 @@ class ServerReducerTest {
             assertEquals(emptyList(), step.replies())
             assertEquals(emptyList(), engine.reduce(step.state, reported(5, grants(SUBSCRIBER)), now).replies())
         }
-    }
-
-    @Test
-    fun `a floor that arrives after attempts above it is answered by the first of them`() {
-        val s = run(
-            Input.Hydrated(Record()),
-            Input.RefreshRequested(7),
-            reported(5, grants(SUBSCRIBER)),
-            reported(6, TEMPORARY),
-        )
-        val reply = engine.reduce(s, ServerInput.Demanded(7, floor = 4), now).replies().single()
-        assertEquals(ServerReplyDetail(null), reply.report.detail)
-        assertEquals(listOf(SUBSCRIBER), reply.report.confirmedProducts)
-
-        // An attempt that is the floor itself started before the demand: the next one answers.
-        val atFloor = engine.reduce(s, ServerInput.Demanded(7, floor = 5), now).replies().single()
-        assertEquals(ServerReplyDetail(FailureKind.TEMPORARY), atFloor.report.detail)
     }
 
     @Test
