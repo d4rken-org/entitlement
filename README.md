@@ -170,7 +170,7 @@ entitlements.report(ServerReport(attemptId, owner = installationId, ServerOutcom
   stored history.
 - A `Grants` report without a configured product is Free and ends grace. `Failed(TEMPORARY)` and `Failed(NOT_READY)`
   withdraw the live answer: grace applies for the configured window after the last confirmation. `Failed(REVOKED)` is
-  Free at once, ends the stored grace and shows as unavailable until a `Grants` report.
+  Free at once and is stored as a complete Free answer; until a `Grants` report, the process shows it as unavailable.
 - `demandFresh()` returns N such that the attempt it guarantees, and only attempts that started after the call, have
   an id above N. `recheck()` waits for that attempt; `demand()` asks for it without waiting. Both leave the attempt to
   the source, also when the caller stops waiting.

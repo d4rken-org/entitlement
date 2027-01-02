@@ -5,6 +5,7 @@ import eu.darken.entitlement.EntitlementConfig
 import eu.darken.entitlement.FreeBasis
 import eu.darken.entitlement.ProBasis
 import eu.darken.entitlement.ProDecision
+import eu.darken.entitlement.ProState
 import eu.darken.entitlement.Source
 import eu.darken.entitlement.core.DAY
 import eu.darken.entitlement.core.ForegroundSource
@@ -36,7 +37,7 @@ class ServerEntitlementsTest {
 
     private fun TestScope.entitlements(
         source: ServerSource = FakeSource(),
-        storage: FakeStorage = FakeStorage(),
+        storage: RecordStorage = FakeStorage(),
         foreground: ForegroundSource = ForegroundSource.NONE,
         hooks: TestHooks = TestHooks(),
     ) = ServerEntitlements.create(
@@ -92,19 +93,8 @@ class ServerEntitlementsTest {
 
     @Test
     fun `a history that couldn't be read at first is still there for the retry`() = runTest {
-        var reads = 0
-        var stored = Record(Verdict.Confirmed(now - DAY, SUBSCRIBER), everProAt = now - DAY, owner = "A")
-        val storage = object : RecordStorage {
-            override suspend fun read(): Record = if (reads++ == 0) throw java.io.IOException("locked") else stored
-            override suspend fun write(record: Record) {
-                stored = record
-            }
-        }
-        val entitlements = ServerEntitlements.create(
-            backgroundScope, SERVER_CONFIG, TestHooks(), FakeSource(), storage, Source("server"), ForegroundSource.NONE,
-            { now }, EmptyCoroutineContext,
-        )
-        runCurrent()
+        val storage = FirstReadFails(Record(Verdict.Confirmed(now - DAY, SUBSCRIBER), everProAt = now - DAY, owner = "A"))
+        val entitlements = entitlements(storage = storage)
         entitlements.report(report(1, TEMPORARY, owner = "A"))
         runCurrent()
         advanceTimeBy(5_001L)
@@ -112,12 +102,31 @@ class ServerEntitlementsTest {
     }
 
     @Test
+    fun `another installation's history read on the retry is replaced on disk, so a restart doesn't revive it`() = runTest {
+        val storage = FirstReadFails(Record(Verdict.Confirmed(now - DAY, SUBSCRIBER), everProAt = now - DAY, owner = "A"))
+        val entitlements = entitlements(storage = storage)
+        entitlements.report(report(1, TEMPORARY, owner = "B"))
+        runCurrent()
+        assertEquals("A", storage.stored.owner) // nothing written while the file was unread
+        advanceTimeBy(5_001L)
+        assertEquals(Entitlement.Free(FreeBasis.NoHistory), entitlements.snapshot().entitlement)
+        assertEquals(Record(owner = "B"), storage.stored)
+
+        val restarted = entitlements(storage = FakeStorage { storage.stored })
+        restarted.report(report(1, NOT_READY, owner = null))
+        runCurrent()
+        assertIs<ProDecision.Denied>(restarted.decide())
+    }
+
+    @Test
     fun `a revocation still counts after a restart, before the source reports it again`() = runTest {
+        val states = mutableListOf<ProState>()
         val storage = FakeStorage { Record(Verdict.Confirmed(now - DAY, SUBSCRIBER), everProAt = now - DAY, owner = "A") }
-        val first = entitlements(storage = storage)
+        val first = entitlements(storage = storage, hooks = TestHooks { states += it })
         first.report(report(1, REVOKED))
         runCurrent()
         assertIs<ProDecision.Denied>(first.decide())
+        assertEquals(ProState.FREE, states.last())
 
         val restarted = entitlements(storage = FakeStorage { storage.writes.last() })
         restarted.report(report(1, TEMPORARY))
@@ -277,5 +286,14 @@ class ServerEntitlementsTest {
         assertFailsWith<IllegalArgumentException> {
             ServerEntitlements.create(backgroundScope, EntitlementConfig(emptyList()), TestHooks(), FakeSource(), FakeStorage())
         }
+    }
+}
+
+/** The first read fails (a lock timeout); later reads see what was written since. */
+private class FirstReadFails(var stored: Record) : RecordStorage {
+    private var reads = 0
+    override suspend fun read(): Record = if (reads++ == 0) throw java.io.IOException("locked") else stored
+    override suspend fun write(record: Record) {
+        stored = record
     }
 }

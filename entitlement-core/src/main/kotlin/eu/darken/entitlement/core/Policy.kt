@@ -203,9 +203,11 @@ class Policy(private val catalog: PolicyCatalog, private val source: Source) {
     private fun onHistoryRecovered(s: PolicyState, input: Input.HistoryRecovered, fx: MutableList<Effect>): PolicyState {
         if (!s.hydrationFailed) return s
         // Installation A's history read back while B reports: B's history is what is in memory, and it is known now.
+        // Written over A's, which the owner reset held back while the file was unread.
         if (s.record.owner != null && input.record.owner != s.record.owner) {
-            val known = s.copy(hydrationFailed = false, storedClassPending = false)
-            return if (s.heldPartial) release(known, fx) else known
+            val version = s.recordVersion + 1
+            fx += Effect.Persist(s.record, version)
+            return s.copy(hydrationFailed = false, storedClassPending = false, heldPartial = false, recordVersion = version)
         }
         // A verdict the provider gave in this process is newer than anything on disk; otherwise the recovered one applies.
         val fresh = s.record.verdict == Verdict.None

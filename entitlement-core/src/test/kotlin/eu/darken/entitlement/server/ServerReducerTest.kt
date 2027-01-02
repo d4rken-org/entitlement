@@ -104,6 +104,14 @@ class ServerReducerTest {
         assertEquals(Entitlement.Free(FreeBasis.ConfirmedAbsent), restarted.entitlement())
     }
 
+    @Test
+    fun `a revocation is a decided Free, also while the stored history can't be read`() {
+        val s = run(Input.Hydrated(Record(), readFailed = true), reported(1, REVOKED))
+        assertEquals(Entitlement.Free(FreeBasis.Unavailable), s.entitlement())
+        assertTrue(s.view().settled)
+        assertTrue(s.view().historyKnown)
+    }
+
     // ---- ordering ----
 
     @Test
@@ -286,9 +294,28 @@ class ServerReducerTest {
     @Test
     fun `the source's answer to a withdrawn request is ignored`() {
         for (late in listOf(ServerInput.Demanded(7, 3), ServerInput.DemandFailed(7))) {
-            val s = run(Input.Hydrated(Record()), Input.RefreshRequested(7), Input.RefreshCancelled(7), late)
-            assertEquals(emptyList(), engine.reduce(s, reported(4, grants(SUBSCRIBER)), now).replies())
+            val s = run(Input.Hydrated(Record()), Input.RefreshRequested(7), reported(4, grants()), Input.RefreshCancelled(7))
+            val step = engine.reduce(s, late, now)
+            assertEquals(emptyList(), step.replies())
+            assertEquals(emptyList(), engine.reduce(step.state, reported(5, grants(SUBSCRIBER)), now).replies())
         }
+    }
+
+    @Test
+    fun `a floor that arrives after attempts above it is answered by the first of them`() {
+        val s = run(
+            Input.Hydrated(Record()),
+            Input.RefreshRequested(7),
+            reported(5, grants(SUBSCRIBER)),
+            reported(6, TEMPORARY),
+        )
+        val reply = engine.reduce(s, ServerInput.Demanded(7, floor = 4), now).replies().single()
+        assertEquals(ServerReplyDetail(null), reply.report.detail)
+        assertEquals(listOf(SUBSCRIBER), reply.report.confirmedProducts)
+
+        // An attempt that is the floor itself started before the demand: the next one answers.
+        val atFloor = engine.reduce(s, ServerInput.Demanded(7, floor = 5), now).replies().single()
+        assertEquals(ServerReplyDetail(FailureKind.TEMPORARY), atFloor.report.detail)
     }
 
     @Test
