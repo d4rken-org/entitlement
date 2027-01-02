@@ -34,7 +34,7 @@ data class RecordFile(
     val sharedPrefsMigration: Boolean = false,
     /**
      * Whether the file stores the history's owner, for a provider whose reports name one. A file without owners neither
-     * reads nor writes `<keyPrefix>.owner`.
+     * reads nor writes `<keyPrefix>.owner`, so the server's history needs it: rename [SERVER] with `SERVER.copy(name = ...)`.
      */
     val owned: Boolean = false,
 ) {
