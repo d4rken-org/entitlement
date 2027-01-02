@@ -15,7 +15,12 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.plus
 import kotlinx.coroutines.sync.Mutex
@@ -75,7 +80,15 @@ internal class PlayStack(
         store.start()
         afterAppStart {
             ownScope.launch {
-                store.knownEverProAt.collect { syncPeriodicSweep() }
+                // A history change or Play's first answer re-checks at once. The hourly re-check catches the history's
+                // age, which changes without a store update, and retries a failed call.
+                combine(store.knownEverProAt, store.views.map { it.settled }.distinctUntilChanged()) { _, _ -> }
+                    .collectLatest {
+                        while (true) {
+                            syncPeriodicSweep()
+                            delay(SWEEP_RECHECK_MS)
+                        }
+                    }
             }
         }
     }
@@ -85,13 +98,18 @@ internal class PlayStack(
     /** What this process last set the periodic sweep to; null before it set anything. Guarded by [sweepLock]. */
     private var sweepArmed: Boolean? = null
 
-    /**
-     * Arms or cancels the periodic sweep to match the history as of now. A failure is logged and leaves [sweepArmed]
-     * as it was, so the next history change or worker run tries again.
-     */
+    /** Arms or cancels the periodic sweep to match the history as of now. A failure is logged, and the next check retries. */
     private suspend fun syncPeriodicSweep() = sweepLock.withLock {
-        val wanted = periodicSweepWanted(config.periodicAckSweep, store.knownEverProAt.value, clock())
+        val wanted = periodicSweepWanted(
+            enabled = config.periodicAckSweep,
+            everProAt = store.knownEverProAt.value,
+            answered = store.views.value.settled,
+            now = clock(),
+        )
         if (wanted == null || wanted == sweepArmed) return@withLock
+        // A call that fails, times out or is cancelled (WorkManager stopping this very worker) may still have taken
+        // effect, so what it set is unknown until it returns.
+        sweepArmed = null
         try {
             if (wanted) scheduler.armPeriodicSweep() else scheduler.disarmPeriodicSweep()
             sweepArmed = wanted
@@ -107,8 +125,8 @@ internal class PlayStack(
     suspend fun ensureAllAcknowledged(): AckSweepResult = acks.sweep { store.refresh(sweepRefreshTimeoutMs) }
 
     /**
-     * One run of the app's ack worker. Afterwards the periodic sweep is checked against the clock: the history's age
-     * changes without a store update, so a lapsed device cancels its sweep on the sweep's own run.
+     * One run of the app's ack worker. Afterwards the periodic sweep is checked again: delay() doesn't run in deep sleep,
+     * so a lapsed device cancels its sweep on the sweep's own run.
      */
     suspend fun runAckWork(input: Data, runAttemptCount: Int): ListenableWorker.Result =
         AckWork.run(input, runAttemptCount, clock) { ensureAllAcknowledged() }.also { syncPeriodicSweep() }
@@ -119,16 +137,20 @@ internal class PlayStack(
     companion object {
         /** How long after the last Pro confirmation the periodic sweep stays armed. */
         const val PERIODIC_SWEEP_HISTORY_MS = 90 * EntitlementConfig.DAY_MS
+        const val SWEEP_RECHECK_MS = 60 * 60 * 1000L
 
         /**
-         * Whether the periodic sweep should be armed, given the last Pro confirmation ever ([everProAt], 0 for none).
-         * Null leaves it as it is: an unknown history is not "no history". Opting out cancels regardless.
+         * Whether the periodic sweep should be armed, given the last Pro confirmation ever ([everProAt], 0 for none)
+         * and whether Play [answered] in this process. Null leaves it as it is: an unknown history is not "no
+         * history", and a cancel waits for Play's answer, which may be a new confirmation (a periodic run that starts
+         * the process must not cancel itself before its lookup). Opting out cancels regardless.
          */
-        fun periodicSweepWanted(enabled: Boolean, everProAt: Long?, now: Long): Boolean? = when {
+        fun periodicSweepWanted(enabled: Boolean, everProAt: Long?, answered: Boolean, now: Long): Boolean? = when {
             !enabled -> false
             everProAt == null -> null
-            everProAt == 0L -> false
-            else -> now - everProAt <= PERIODIC_SWEEP_HISTORY_MS
+            everProAt > 0L && now - everProAt <= PERIODIC_SWEEP_HISTORY_MS -> true
+            !answered -> null
+            else -> false
         }
     }
 }

@@ -587,8 +587,25 @@ class AckTest {
     @Test
     fun `without Pro history the periodic sweep isn't armed`() = runTest {
         val scheduler = FakeScheduler()
-        stack(portWith(), scheduler)
+        val port = portWith()
+        stack(port, scheduler)
+        port.up()
+        runCurrent()
         assertEquals(0, scheduler.periodic)
+    }
+
+    @Test
+    fun `the first Pro confirmation arms the periodic sweep`() = runTest {
+        val scheduler = FakeScheduler()
+        val port = portWith()
+        stack(port, scheduler)
+        port.up()
+        runCurrent()
+        assertEquals(1, scheduler.disarmed)
+
+        port.purchase(owned(SUB_ID))
+        runCurrent()
+        assertEquals(1, scheduler.periodic)
     }
 
     @Test
@@ -604,10 +621,42 @@ class AckTest {
     }
 
     @Test
-    fun `a last Pro confirmation older than 90 days cancels the periodic sweep at start`() = runTest {
+    fun `a last Pro confirmation older than 90 days cancels the periodic sweep once Play answered`() = runTest {
         val scheduler = FakeScheduler()
-        stack(portWith(), scheduler, storage = proHistory(base - 90 * DAY - 1))
+        val port = portWith()
+        stack(port, scheduler, storage = proHistory(base - 90 * DAY - 1))
+        assertEquals(0, scheduler.disarmed)
+
+        port.up()
+        runCurrent()
         assertEquals(0, scheduler.periodic)
+        assertEquals(1, scheduler.disarmed)
+    }
+
+    @Test
+    fun `a stale history doesn't cancel before Play's answer, which may renew it`() = runTest {
+        val scheduler = FakeScheduler()
+        val port = portWith(owned(SUB_ID))
+        stack(port, scheduler, storage = proHistory(base - 91 * DAY))
+        assertEquals(0, scheduler.disarmed)
+
+        port.up()
+        runCurrent()
+        assertEquals(1, scheduler.periodic)
+        assertEquals(0, scheduler.disarmed)
+    }
+
+    @Test
+    fun `a history that passes 90 days while the process lives cancels the periodic sweep within the hour`() = runTest {
+        val scheduler = FakeScheduler()
+        val port = portWith()
+        stack(port, scheduler, storage = proHistory(base - 89 * DAY))
+        port.up()
+        runCurrent()
+        assertEquals(1, scheduler.periodic)
+
+        skew = 2 * DAY
+        advanceTimeBy(PlayStack.SWEEP_RECHECK_MS + 1)
         assertEquals(1, scheduler.disarmed)
     }
 
@@ -626,17 +675,38 @@ class AckTest {
     }
 
     @Test
-    fun `a renewed confirmation keeps the periodic sweep armed past the old history's 90 days`() = runTest {
+    fun `a confirmation in this process keeps the periodic sweep armed past the stored history's 90 days`() = runTest {
         val scheduler = FakeScheduler()
         val port = portWith(owned(SUB_ID))
         val stack = stack(port, scheduler, storage = proHistory(base - 89 * DAY))
         port.up()
         runCurrent()
 
+        port.answers[SUBSCRIPTION] = { PlayResult.OK to emptyList() }
         skew = 2 * DAY
         stack.runAckWork(periodicRun, 0)
+        assertEquals(Entitlement.Free(FreeBasis.ConfirmedAbsent), stack.store.views.value.entitlement)
         assertEquals(1, scheduler.periodic)
         assertEquals(0, scheduler.disarmed)
+    }
+
+    @Test
+    fun `a cancel that failed doesn't keep a later confirmation from arming again`() = runTest {
+        val scheduler = FakeScheduler()
+        val port = portWith()
+        val stack = stack(port, scheduler, storage = proHistory(base - 89 * DAY))
+        port.up()
+        runCurrent()
+
+        skew = 2 * DAY
+        scheduler.fail = IllegalStateException("WorkManager broken")
+        stack.runAckWork(periodicRun, 0)
+        assertEquals(1, scheduler.disarmed)
+
+        scheduler.fail = null
+        port.purchase(owned(SUB_ID))
+        runCurrent()
+        assertEquals(2, scheduler.periodic)
     }
 
     @Test
@@ -645,7 +715,10 @@ class AckTest {
         stack(portWith(), scheduler, storage = proHistory(base - DAY))
         assertEquals(1, scheduler.periodic)
 
-        stack(portWith(), scheduler, storage = FakeStorage())
+        val port = portWith()
+        stack(port, scheduler, storage = FakeStorage())
+        port.up()
+        runCurrent()
         assertEquals(1, scheduler.disarmed)
     }
 
@@ -653,7 +726,7 @@ class AckTest {
     fun `while the history is unreadable the periodic sweep is left as it is`() = runTest {
         val scheduler = FakeScheduler()
         val port = portWith()
-        // Failing writes keep the stored history for the retried read, as a storage that can't be read may do.
+        // Failing writes keep the stored history for the retried read.
         stack(port, scheduler, storage = proHistory(base - DAY).apply { failedReads = 1; failWrites = true })
         port.up()
         runCurrent()
@@ -668,7 +741,7 @@ class AckTest {
     }
 
     @Test
-    fun `a failure to arm the periodic sweep is contained and retried at the next run`() = runTest {
+    fun `a failure to arm the periodic sweep is contained and retried within the hour`() = runTest {
         val hooks = TestHooks()
         val scheduler = FakeScheduler().apply { fail = IllegalStateException("WorkManager broken") }
         val stack = stack(portWith(), scheduler, hooks, storage = proHistory(base - DAY))
@@ -679,7 +752,9 @@ class AckTest {
         })
 
         scheduler.fail = null
-        stack.runAckWork(periodicRun, 0)
+        advanceTimeBy(PlayStack.SWEEP_RECHECK_MS + 1)
+        assertEquals(2, scheduler.periodic)
+        advanceTimeBy(PlayStack.SWEEP_RECHECK_MS + 1)
         assertEquals(2, scheduler.periodic)
     }
 
@@ -694,11 +769,15 @@ class AckTest {
     @Test
     fun `the 90 days are measured from the last Pro confirmation`() {
         val now = 1_000 * DAY
-        assertEquals(null, PlayStack.periodicSweepWanted(true, null, now))
-        assertEquals(false, PlayStack.periodicSweepWanted(true, 0L, now))
-        assertEquals(true, PlayStack.periodicSweepWanted(true, now - 90 * DAY, now))
-        assertEquals(false, PlayStack.periodicSweepWanted(true, now - 90 * DAY - 1, now))
-        assertEquals(false, PlayStack.periodicSweepWanted(false, now, now))
-        assertEquals(false, PlayStack.periodicSweepWanted(false, null, now))
+        fun wanted(enabled: Boolean, everProAt: Long?, answered: Boolean = true) =
+            PlayStack.periodicSweepWanted(enabled, everProAt, answered, now)
+        assertEquals(null, wanted(true, null))
+        assertEquals(false, wanted(true, 0L))
+        assertEquals(null, wanted(true, 0L, answered = false))
+        assertEquals(true, wanted(true, now - 90 * DAY, answered = false))
+        assertEquals(false, wanted(true, now - 90 * DAY - 1))
+        assertEquals(null, wanted(true, now - 90 * DAY - 1, answered = false))
+        assertEquals(false, wanted(false, now))
+        assertEquals(false, wanted(false, null, answered = false))
     }
 }

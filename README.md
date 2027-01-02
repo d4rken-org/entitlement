@@ -77,10 +77,11 @@ and the user may not open the app in that time. A first purchase made outside th
 covered. The sweep needs a network connection, and Doze and app standby can delay it
 ([Optimize for Doze and App Standby](https://developer.android.com/training/monitoring-device-state/doze-standby)).
 
-The library checks this when the history changes, at each start and after each run of the worker, and cancels the
-sweep once the last confirmation is more than 90 days old or the record has none. While the stored history can't be
-read, it leaves the sweep as it is. `periodicAckSweep = false` in `EntitlementConfig` turns the sweep off; the next
-start cancels it.
+The library checks this when the history changes, when Play first answers, every hour and after each run of the
+worker. It cancels the sweep once the last confirmation is more than 90 days old or the record has none, but only after
+Play has answered in that process, since the answer may be a new confirmation. While the stored history can't be read,
+it leaves the sweep as it is unless Pro is confirmed in the meantime. `periodicAckSweep = false` in `EntitlementConfig`
+turns the sweep off; the next start cancels it.
 
 An app that sets its own WorkManager configuration (e.g. for a worker factory) implements `Configuration.Provider` and
 removes WorkManager's default initializer from its manifest, or the configuration doesn't take effect

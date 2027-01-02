@@ -86,7 +86,10 @@ class EntitlementStore<S>(
 
     private val _knownEverProAt = MutableStateFlow<Long?>(null)
 
-    /** [PolicyState.knownEverProAt] as of the latest step. */
+    /**
+     * The last Pro confirmation ever on this install ([Record.everProAt]) as of the latest step, 0 for none. Null before
+     * the history is read, and while it is unreadable unless Pro was confirmed in this process.
+     */
     val knownEverProAt: StateFlow<Long?> = _knownEverProAt.asStateFlow()
 
     private val started = AtomicBoolean(false)
