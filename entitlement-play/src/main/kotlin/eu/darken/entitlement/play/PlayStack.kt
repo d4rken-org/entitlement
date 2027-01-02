@@ -161,7 +161,8 @@ internal class PlayStack(
         fun periodicSweepWanted(enabled: Boolean, everProAt: Long?, answered: Boolean, now: Long): Boolean? = when {
             !enabled -> false
             everProAt == null -> null
-            everProAt > 0L && now - everProAt <= PERIODIC_SWEEP_HISTORY_MS -> true
+            // A confirmation dated after now (a clock set back, a restored or edited file) arms nothing.
+            everProAt > 0L && now - everProAt in 0..PERIODIC_SWEEP_HISTORY_MS -> true
             !answered -> null
             else -> false
         }

@@ -805,6 +805,10 @@ class AckTest {
         assertEquals(true, wanted(true, now - 90 * DAY, answered = false))
         assertEquals(false, wanted(true, now - 90 * DAY - 1))
         assertEquals(null, wanted(true, now - 90 * DAY - 1, answered = false))
+        assertEquals(true, wanted(true, now))
+        // Dated after now: a clock set back, or a restored or edited file.
+        assertEquals(false, wanted(true, now + 1))
+        assertEquals(null, wanted(true, now + 1, answered = false))
         assertEquals(false, wanted(false, now))
         assertEquals(false, wanted(false, null, answered = false))
     }
