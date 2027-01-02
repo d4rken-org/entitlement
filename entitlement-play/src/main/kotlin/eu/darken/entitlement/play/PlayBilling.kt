@@ -47,7 +47,7 @@ interface PlayBilling : ProDisplay, ProGate {
     /**
      * What the upgrade screen can sell, priced by Play: one-time products, and subscriptions' configured offers. While
      * the connection's last failure was BILLING_UNAVAILABLE, fails at once with [BillingFailure.Unavailable] and asks
-     * for a new connection, which a later call uses.
+     * for a new connection, which a later call can use once it's up.
      */
     suspend fun offers(timeoutMs: Long = 15_000L): OffersResult
 

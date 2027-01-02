@@ -129,7 +129,10 @@ internal data class PlayState(
     val lastSheet: SheetLaunch? = null,
     /** The product of a sheet Play ended with "already owned", while the silent lookup for it waits or runs. */
     val reconciling: ProProduct? = null,
-    /** Sheet endings with "already owned", held until the silent lookup for them answers: then they report its result. */
+    /**
+     * Sheet endings with "already owned", held until the silent lookup for them answers: then they report its result.
+     * Endings that arrive meanwhile wait behind them, in order.
+     */
     val alreadyOwned: List<PlayEffect.PurchaseFlowResult> = emptyList(),
     /** The code launchBillingFlow last returned as a failure, until its echo on the purchases listener arrives. */
     val launchEcho: Int? = null,
@@ -209,8 +212,14 @@ internal class PlayReducer(config: EntitlementConfig) : ProviderReducer<PlayStat
         // First in the step: the outcome it sends can wake a collector that reads busy at once.
         if (next.reconciling != before.reconciling) o.fx.add(0, PlayEffect.Reconciling(next.reconciling))
         if (next.alreadyOwned.isNotEmpty() && !waiting) {
-            val reply = o.replies.lastOrNull { it.requestId == INTERNAL_REQUEST }
-            next.alreadyOwned.forEach { o.fx += it.copy(unreconciled = unreconciled(it.launch?.product, reply, next)) }
+            val replies = o.replies.filter { it.requestId == INTERNAL_REQUEST }
+            next.alreadyOwned.forEach { ending ->
+                o.fx += if (ending.result.outcome == Outcome.ALREADY_OWNED) {
+                    ending.copy(unreconciled = unreconciled(ending.launch?.product, replies, next))
+                } else {
+                    ending
+                }
+            }
             next = next.copy(alreadyOwned = emptyList())
         }
         return next
@@ -219,18 +228,19 @@ internal class PlayReducer(config: EntitlementConfig) : ProviderReducer<PlayStat
     /**
      * Why the silent lookup after "already owned" didn't find [target] (any known product without a sheet), or null if it
      * did, owned or pending. Like [alreadyOwnedResult] for a launch: a complete answer without it is a mismatch (another
-     * Google account, typically). No reply: nothing known, the views tell.
+     * Google account, typically). [replies]: usually one; a running lookup and a queued one cut short by the same lost
+     * connection answer together, and then any that found it counts. None: nothing known, the views tell.
      */
-    private fun unreconciled(target: ProProduct?, reply: ProviderReply?, s: PlayState): BillingFailure? {
-        if (reply == null) return null
+    private fun unreconciled(target: ProProduct?, replies: List<ProviderReply>, s: PlayState): BillingFailure? {
+        if (replies.isEmpty()) return null
         // What the views show too: owned now, or a pending payment.
         val shown = currentPurchases(s).filter { it.isOwned } + retainedPurchases(s).filter { it.state == PurchaseState.PENDING }
-        val seen = reply.confirmedProducts + reply.pendingProducts + knownIds(shown)
+        val seen = replies.flatMap { it.confirmedProducts + it.pendingProducts } + knownIds(shown)
         val found = if (target == null) seen.isNotEmpty() else target.id in seen
         return when {
             found -> null
-            reply.isComplete -> BillingFailure.OwnershipMismatch
-            else -> reply.failure.toBillingFailure()
+            replies.any { it.isComplete } -> BillingFailure.OwnershipMismatch
+            else -> replies.firstNotNullOfOrNull { it.failure }.toBillingFailure()
         }
     }
 
@@ -430,7 +440,11 @@ internal class PlayReducer(config: EntitlementConfig) : ProviderReducer<PlayStat
             val sheet = s.openSheet ?: s.lastSheet
             val ending = PlayEffect.PurchaseFlowResult(input.result, sheet)
             val ended = s.copy(openSheet = null)
-            if (input.result.outcome != Outcome.ALREADY_OWNED) return ended.also { o.fx += ending }
+            if (input.result.outcome != Outcome.ALREADY_OWNED) {
+                // Behind a held ending, in order: an app that takes a launch's first outcome must get the held one.
+                if (ended.alreadyOwned.isNotEmpty()) return ended.copy(alreadyOwned = ended.alreadyOwned + ending)
+                return ended.also { o.fx += ending }
+            }
             // Async ITEM_ALREADY_OWNED after the sheet opened: reconcile silently with a fresh lookup, busy meanwhile.
             // The ending waits for that lookup, so the app hears whether it found the product.
             val reconciling = ended.copy(reconciling = sheet?.product, alreadyOwned = ended.alreadyOwned + ending)

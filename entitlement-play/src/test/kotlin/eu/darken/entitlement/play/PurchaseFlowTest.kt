@@ -16,6 +16,7 @@ import eu.darken.entitlement.core.InertEntitlements
 import eu.darken.entitlement.core.LookupReport
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.asCoroutineDispatcher
@@ -303,11 +304,28 @@ class PurchaseFlowTest {
     }
 
     @Test
-    fun `BILLING_UNAVAILABLE from a details query counts for availability`() = runTest {
+    fun `BILLING_UNAVAILABLE from a details query counts for availability, but a live connection is still asked`() = runTest {
         val s = setup { detailsAnswers[ONE_TIME] = { BU to DetailsAnswer(emptyList()) } }
         s.billing.offers()
         runCurrent()
         assertTrue(s.stack.store.providerState.unavailable)
+        val asked = s.edge.detailQueries.size
+        s.edge.detailsAnswers.remove(ONE_TIME)
+        assertIs<OffersResult.Loaded>(s.billing.offers())
+        assertEquals(asked + 2, s.edge.detailQueries.size)
+
+        // The connection drops, and offers() runs before the owner has heard why: not a BILLING_UNAVAILABLE failure.
+        s.edge.detailsAnswers[ONE_TIME] = { BU to DetailsAnswer(emptyList()) }
+        s.billing.offers()
+        runCurrent()
+        s.edge.detailsAnswers.remove(ONE_TIME)
+        s.edge.disconnect()
+        val offers = async(start = CoroutineStart.UNDISPATCHED) { s.billing.offers() }
+        assertFalse(offers.isCompleted)
+        runCurrent()
+        s.edge.up()
+        runCurrent()
+        assertIs<OffersResult.Loaded>(offers.await())
     }
 
     // ---- the purchase check ----
@@ -1005,6 +1023,42 @@ class PurchaseFlowTest {
         val held = PlayEffect.PurchaseFlowResult(alreadyOwned, first, unreconciled = BillingFailure.Network)
         assertEquals(listOf(held, held), all<PlayEffect.PurchaseFlowResult>())
         assertEquals(PurchaseOutcome(1L, PurchaseOutcome.Kind.Failed(BillingFailure.Network)), held.toOutcome())
+    }
+
+    @Test
+    fun `an ending Play reports while an already-owned one is held follows it, after busy ended`(): Unit = with(Harness()) {
+        ready()
+        val sheet = SheetLaunch(1L, iap, null)
+        feed(PlayInput.LaunchReturned(sheet, PlayResult.OK, state.seq, state.connId))
+        val alreadyOwned = PlayResult(Codes.ITEM_ALREADY_OWNED)
+        feed(PlayInput.PurchasesUpdated(alreadyOwned, emptyList()))
+        feed(PlayInput.PurchasesUpdated(PlayResult(Codes.USER_CANCELED), emptyList()))
+        assertEquals(emptyList(), all<PlayEffect.PurchaseFlowResult>())
+        answer(ONE_TIME)
+        val last = answer(SUBSCRIPTION)
+        val released = last.filter { it is PlayEffect.Reconciling || it is PlayEffect.PurchaseFlowResult }
+        assertEquals(
+            listOf(
+                PlayEffect.Reconciling(null),
+                PlayEffect.PurchaseFlowResult(alreadyOwned, sheet, unreconciled = BillingFailure.OwnershipMismatch),
+                PlayEffect.PurchaseFlowResult(PlayResult(Codes.USER_CANCELED), sheet),
+            ),
+            released,
+        )
+    }
+
+    @Test
+    fun `a running and a queued silent lookup cut short together count what either found`(): Unit = with(Harness()) {
+        ready()
+        val sheet = SheetLaunch(1L, iap, null)
+        feed(PlayInput.LaunchReturned(sheet, PlayResult.OK, state.seq, state.connId))
+        val alreadyOwned = PlayResult(Codes.ITEM_ALREADY_OWNED)
+        feed(PlayInput.PurchasesUpdated(alreadyOwned, emptyList())) // starts lookup A
+        answer(ONE_TIME, owned(IAP_ID))
+        feed(PlayInput.PurchasesUpdated(alreadyOwned, emptyList())) // queued for the next lookup
+        lose(NET) // A's subscription half never answers; the queued request gets the failure
+        assertEquals(List(2) { PlayEffect.PurchaseFlowResult(alreadyOwned, sheet) }, all<PlayEffect.PurchaseFlowResult>())
+        assertEquals(emptyList(), state.alreadyOwned)
     }
 
     @Test
