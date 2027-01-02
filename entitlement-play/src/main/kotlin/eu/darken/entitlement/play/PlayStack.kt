@@ -25,6 +25,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.plus
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.CoroutineContext
 
 /** The Play flavor's parts, wired: the store with the Play adapter, its driver, the acknowledgements. */
@@ -98,12 +99,15 @@ internal class PlayStack(
     /** What this process last set the periodic sweep to; null before it set anything. Guarded by [sweepLock]. */
     private var sweepArmed: Boolean? = null
 
+    /** Worker runs in progress: their own lookups may still bring a confirmation. */
+    private val workerRuns = AtomicInteger(0)
+
     /** Arms or cancels the periodic sweep to match the history as of now. A failure is logged, and the next check retries. */
     private suspend fun syncPeriodicSweep() = sweepLock.withLock {
         val wanted = periodicSweepWanted(
             enabled = config.periodicAckSweep,
             everProAt = store.knownEverProAt.value,
-            answered = store.views.value.settled,
+            answered = store.views.value.settled && workerRuns.get() == 0,
             now = clock(),
         )
         if (wanted == null || wanted == sweepArmed) return@withLock
@@ -128,8 +132,16 @@ internal class PlayStack(
      * One run of the app's ack worker. Afterwards the periodic sweep is checked again: delay() doesn't run in deep sleep,
      * so a lapsed device cancels its sweep on the sweep's own run.
      */
-    suspend fun runAckWork(input: Data, runAttemptCount: Int): ListenableWorker.Result =
-        AckWork.run(input, runAttemptCount, clock) { ensureAllAcknowledged() }.also { syncPeriodicSweep() }
+    suspend fun runAckWork(input: Data, runAttemptCount: Int): ListenableWorker.Result {
+        workerRuns.incrementAndGet()
+        val result = try {
+            AckWork.run(input, runAttemptCount, clock) { ensureAllAcknowledged() }
+        } finally {
+            workerRuns.decrementAndGet()
+        }
+        syncPeriodicSweep()
+        return result
+    }
 
     /** A connection setup, then a lookup that may have to wait for one already running. */
     private val sweepRefreshTimeoutMs = timings.setupMs + 2 * timings.queryMs
@@ -140,10 +152,11 @@ internal class PlayStack(
         const val SWEEP_RECHECK_MS = 60 * 60 * 1000L
 
         /**
-         * Whether the periodic sweep should be armed, given the last Pro confirmation ever ([everProAt], 0 for none)
-         * and whether Play [answered] in this process. Null leaves it as it is: an unknown history is not "no
-         * history", and a cancel waits for Play's answer, which may be a new confirmation (a periodic run that starts
-         * the process must not cancel itself before its lookup). Opting out cancels regardless.
+         * Whether the periodic sweep should be armed, given the last Pro confirmation ever ([everProAt], 0 for none).
+         * [answered]: the first billing check in this process completed or failed, and no worker run is waiting for
+         * its own. Null leaves the sweep as it is: an unknown history is not "no history", and a cancel waits for
+         * those checks, which may bring a new confirmation (a periodic run must not cancel itself before its lookup).
+         * Opting out cancels regardless.
          */
         fun periodicSweepWanted(enabled: Boolean, everProAt: Long?, answered: Boolean, now: Long): Boolean? = when {
             !enabled -> false

@@ -647,6 +647,29 @@ class AckTest {
     }
 
     @Test
+    fun `a stale history isn't cancelled while a worker run waits for its own lookup`() = runTest {
+        val scheduler = FakeScheduler()
+        val port = portWith().apply { answers.remove(SUBSCRIPTION) }
+        val stack = stack(port, scheduler, storage = proHistory(base - 91 * DAY))
+        port.up()
+        runCurrent()
+        val run = async { stack.runAckWork(periodicRun, 0) }
+        runCurrent()
+
+        // The start's lookup finds nothing; the worker's lookup runs after it.
+        port.client.answer(SUBSCRIPTION)
+        runCurrent()
+        assertTrue(stack.store.views.value.settled)
+        assertEquals(0, scheduler.disarmed)
+
+        port.client.answer(SUBSCRIPTION, owned(SUB_ID))
+        runCurrent()
+        assertEquals(ListenableWorker.Result.success(), run.await())
+        assertEquals(1, scheduler.periodic)
+        assertEquals(0, scheduler.disarmed)
+    }
+
+    @Test
     fun `a history that passes 90 days while the process lives cancels the periodic sweep within the hour`() = runTest {
         val scheduler = FakeScheduler()
         val port = portWith()
@@ -741,21 +764,26 @@ class AckTest {
     }
 
     @Test
-    fun `a failure to arm the periodic sweep is contained and retried within the hour`() = runTest {
+    fun `a failure to arm the periodic sweep is contained and retried an hour later`() = runTest {
         val hooks = TestHooks()
         val scheduler = FakeScheduler().apply { fail = IllegalStateException("WorkManager broken") }
-        val stack = stack(portWith(), scheduler, hooks, storage = proHistory(base - DAY))
-        assertEquals(1, scheduler.periodic)
-        assertEquals(Entitlement.Free(FreeBasis.NoHistory), stack.store.views.value.entitlement)
+        val port = portWith()
+        val stack = stack(port, scheduler, hooks, storage = proHistory(base - DAY))
+        port.up()
+        runCurrent()
+        val attempts = scheduler.periodic
+        assertEquals(Entitlement.Free(FreeBasis.ConfirmedAbsent), stack.store.views.value.entitlement)
         assertTrue(hooks.logs.any { (priority, message) ->
             priority == LogPriority.WARN && message == "setting up the periodic ack sweep failed: java.lang.IllegalStateException"
         })
 
         scheduler.fail = null
+        advanceTimeBy(PlayStack.SWEEP_RECHECK_MS - 1)
+        assertEquals(attempts, scheduler.periodic)
+        advanceTimeBy(2)
+        assertEquals(attempts + 1, scheduler.periodic)
         advanceTimeBy(PlayStack.SWEEP_RECHECK_MS + 1)
-        assertEquals(2, scheduler.periodic)
-        advanceTimeBy(PlayStack.SWEEP_RECHECK_MS + 1)
-        assertEquals(2, scheduler.periodic)
+        assertEquals(attempts + 1, scheduler.periodic)
     }
 
     @Test

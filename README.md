@@ -79,7 +79,8 @@ covered. The sweep needs a network connection, and Doze and app standby can dela
 
 The library checks this when the history changes, when Play first answers, every hour and after each run of the
 worker. It cancels the sweep once the last confirmation is more than 90 days old or the record has none, but only after
-Play has answered in that process, since the answer may be a new confirmation. While the stored history can't be read,
+the first billing check in that process completed or failed and no worker run is still waiting for its own, since
+either may bring a new confirmation. While the stored history can't be read,
 it leaves the sweep as it is unless Pro is confirmed in the meantime. `periodicAckSweep = false` in `EntitlementConfig`
 turns the sweep off; the next start cancels it.
 
