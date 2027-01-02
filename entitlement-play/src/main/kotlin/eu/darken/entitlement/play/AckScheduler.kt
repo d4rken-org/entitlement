@@ -116,7 +116,10 @@ internal class WorkManagerAckScheduler(
     }
 
     companion object {
-        /** Play refunds a purchase that isn't acknowledged within 3 days (Play Billing docs, "Process purchases"). */
+        /**
+         * Play refunds a purchase that isn't acknowledged within 3 days (Play Billing docs, "Notify Google the purchase
+         * was processed").
+         */
         const val ACK_DEADLINE_MS = 3 * 24 * 60 * 60 * 1000L
         const val LAUNCH_DELAY_MS = 30 * 60 * 1000L
         const val RESCUE_DELAY_MS = 60 * 1000L

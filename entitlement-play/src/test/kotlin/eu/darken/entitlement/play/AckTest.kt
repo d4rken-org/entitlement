@@ -574,13 +574,13 @@ class AckTest {
         assertEquals(0, on.disarmed)
 
         val broken = FakeScheduler().apply { fail = IllegalStateException("WorkManager broken") }
-        val stack = stack(portWith(), broken)
+        val stack = stack(portWith(), broken, config = CONFIG.copy(periodicAckSweep = true))
         assertEquals(1, broken.periodic)
         assertEquals(Entitlement.Free(FreeBasis.NoHistory), stack.store.views.value.entitlement)
     }
 
     @Test
-    fun `an app that opts out of the periodic sweep cancels one an earlier start armed`() = runTest {
+    fun `an app that opts out of the periodic sweep disarms it at start`() = runTest {
         val off = FakeScheduler()
         stack(portWith(), off, config = CONFIG.copy(periodicAckSweep = false))
         assertEquals(0, off.periodic)

@@ -69,11 +69,13 @@ Its `doWork()` delegates:
 override suspend fun doWork(): Result = billing.runAckWork(inputData, runAttemptCount)
 ```
 
-The library also runs the worker every 12 hours, for purchases made outside the app (e.g. a resubscribe in the Play
-Store). Play refunds a purchase that isn't acknowledged within 3 days
+By default the library schedules the worker at a 12-hour interval, for purchases made outside the app (e.g.
+resubscribing in the Play Store after the subscription expired). Play refunds a new purchase that isn't acknowledged
+within 3 days of completing
 ([Notify Google the purchase was processed](https://developer.android.com/google/play/billing/integrate#notifying-google)),
-and the user may not open the app in that time. `periodicAckSweep = false` in `EntitlementConfig` turns this off; the
-next start cancels the sweep.
+and the user may not open the app in that time. The sweep needs a network connection, and Doze and app standby can
+delay it ([Optimize for Doze and App Standby](https://developer.android.com/training/monitoring-device-state/doze-standby)).
+`periodicAckSweep = false` in `EntitlementConfig` turns it off; the next start cancels the sweep.
 
 An app that sets its own WorkManager configuration (e.g. for a worker factory) implements `Configuration.Provider` and
 removes WorkManager's default initializer from its manifest, or the configuration doesn't take effect
@@ -142,6 +144,11 @@ and optionally a clock. It only builds the work. An app test initializes a test 
 `WorkManagerTestInitHelper` from `androidx.work:work-testing`, enqueues the request and satisfies its delay and
 constraints with `TestDriver`. To check rollback compatibility, a test `WorkerFactory` resolves the persisted worker
 class name to the previous release's implementation, and the test verifies that it runs the work.
+
+Periodic work can survive a rollback: a release from before the library may leave it scheduled. Its input sets
+`purchase.ack.mode` to `periodic` and has no `purchase.ack.expiresAt` deadline, so a worker that requires the deadline
+fails each run without sweeping. Check the fixture's `periodicSweep()` request against the previous release's worker
+too.
 
 ```kotlin
 val work = AckWorkFixture(PurchaseAckWorker::class.java, context.packageName)
