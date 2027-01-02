@@ -228,26 +228,28 @@ internal class ServerDriver(private val source: ServerSource, private val gate: 
  * floor answers its request from the step that applies it. Reports keep their order.
  */
 internal class DemandGate {
-    private var asking = 0
-    private val held = ArrayList<Input>()
+    private var started = 0L
+    private val running = java.util.TreeSet<Long>()
+
+    /** Each with the newest ask that had started when it arrived: it waits for the asks up to that one only. */
+    private val held = ArrayDeque<Pair<Long, Input>>()
 
     fun report(input: Input, post: (Input) -> Unit) = synchronized(this) {
-        if (asking > 0) held += input else post(input)
+        if (running.isEmpty()) post(input) else held.addLast(started to input)
     }
 
-    /** Runs [ask]; posts what it returns, then every report held meanwhile once no other ask is running. */
+    /** Runs [ask]; posts what it returns, then the held reports that waited only for asks that have finished. */
     suspend fun asking(post: (Input) -> Unit, ask: suspend () -> Input?) {
-        synchronized(this) { asking++ }
+        val seq = synchronized(this) { (++started).also { running += it } }
         var result: Input? = null
         try {
             result = ask()
         } finally {
             synchronized(this) {
                 result?.let(post)
-                if (--asking == 0) {
-                    held.forEach(post)
-                    held.clear()
-                }
+                running -= seq
+                // An ask that started after a report arrived can't be answered by it: that attempt started before.
+                while (held.isNotEmpty() && running.none { it <= held.first().first }) post(held.removeFirst().second)
             }
         }
     }
