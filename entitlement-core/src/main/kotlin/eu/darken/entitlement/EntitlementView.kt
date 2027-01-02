@@ -6,8 +6,9 @@ data class EntitlementView(
     /** The provider answered or definitively failed at least once in this process. */
     val settled: Boolean,
     /**
-     * The Pro history is known: read from storage, or replaced by a verdict the provider gave in this process. False
-     * while the history couldn't be read: "unreadable" is not "no history", so a gate won't deny on it.
+     * The Pro history is known: read from storage, or replaced in this process by a verdict the provider gave or by an
+     * owner change the stored history can't undo. False while the history couldn't be read: "unreadable" is not "no
+     * history", so a gate won't deny on it.
      */
     val historyKnown: Boolean,
     /** Owned purchases in the provider's current answer, unknown products included, newest first. */
