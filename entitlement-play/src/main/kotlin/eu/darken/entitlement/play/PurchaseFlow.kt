@@ -384,6 +384,7 @@ internal fun PlayEffect.PurchaseFlowResult.toOutcome(): PurchaseOutcome {
     val kind = when {
         result.outcome == Outcome.CANCELLED -> PurchaseOutcome.Kind.Cancelled
         result.outcome == Outcome.ALREADY_OWNED -> PurchaseOutcome.Kind.AlreadyOwned
+        result.code == Codes.BILLING_UNAVAILABLE -> PurchaseOutcome.Kind.PaymentDeclined
         result.outcome == Outcome.ITEM_UNAVAILABLE && launch != null ->
             PurchaseOutcome.Kind.Failed(BillingFailure.OfferUnavailable(launch.product, launch.offer))
         else -> PurchaseOutcome.Kind.Failed(result.toFailure().toBillingFailure())

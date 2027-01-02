@@ -161,7 +161,10 @@ sealed interface RestoreResult {
 
 /** Why Play couldn't answer, classified for the app's error UI. */
 sealed interface BillingFailure {
-    /** Play billing isn't available on this device or account (BILLING_UNAVAILABLE). */
+    /**
+     * Play billing isn't available on this device or account: BILLING_UNAVAILABLE from a query or from the launch call.
+     * In a purchase callback the same code is [PurchaseOutcome.Kind.PaymentDeclined].
+     */
     data object Unavailable : BillingFailure
 
     /** The Play service is unreachable, disconnected or timed out. */
