@@ -179,7 +179,7 @@ class ReviewFindingsTest {
 
     @Test
     fun `the returning-buyer banner keeps its data after a no-purchase answer`(): Unit = with(Harness()) {
-        hydrate(LegacyCodec.decode(LegacyKeys(lastProAt = now - 40 * DAY, lastProSku = SUB_ID)))
+        hydrate(Record(Verdict.Confirmed(now - 40 * DAY, SUB_ID), everProAt = now - 40 * DAY))
         up()
         answer(ONE_TIME)
         answer(SUBSCRIPTION)

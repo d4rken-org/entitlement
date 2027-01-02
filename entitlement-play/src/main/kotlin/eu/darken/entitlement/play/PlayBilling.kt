@@ -19,6 +19,7 @@ import eu.darken.entitlement.Source
 import eu.darken.entitlement.android.MainProcess
 import eu.darken.entitlement.android.ProcessCheck
 import eu.darken.entitlement.android.ProcessForeground
+import eu.darken.entitlement.android.RecordStorages
 import eu.darken.entitlement.core.ForegroundSource
 import eu.darken.entitlement.core.InertEntitlements
 import eu.darken.entitlement.core.LookupReport
@@ -99,7 +100,7 @@ interface PlayBilling : ProDisplay, ProGate {
             ) {
                 playBilling(check != ProcessCheck.SECONDARY, hooks, config, ProcessForeground()) {
                     val clock: () -> Long = System::currentTimeMillis
-                    val records = RecordDataStores.open(app, storage, hooks, clock)
+                    val records = RecordStorages.dataStore(app, hooks, storage.file)
                     // The supplier runs at the first enqueue, not here: see PlayStack's afterAppStart.
                     val scheduler =
                         WorkManagerAckScheduler(WorkManagerEnqueuer { WorkManager.getInstance(app) }, ackWorker, app.packageName, clock)

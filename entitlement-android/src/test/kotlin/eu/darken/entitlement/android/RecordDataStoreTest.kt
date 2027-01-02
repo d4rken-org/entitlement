@@ -1,4 +1,4 @@
-package eu.darken.entitlement.play
+package eu.darken.entitlement.android
 
 import android.content.SharedPreferences
 import androidx.datastore.core.DataMigration
@@ -14,7 +14,18 @@ import eu.darken.entitlement.EntitlementHooks
 import eu.darken.entitlement.LogPriority
 import eu.darken.entitlement.ProBasis
 import eu.darken.entitlement.ProState
+import eu.darken.entitlement.Source
+import eu.darken.entitlement.core.Attempt
+import eu.darken.entitlement.core.Effect
+import eu.darken.entitlement.core.Engine
+import eu.darken.entitlement.core.EntitlementStore
+import eu.darken.entitlement.core.Input
+import eu.darken.entitlement.core.Policy
 import eu.darken.entitlement.core.PolicyCatalog
+import eu.darken.entitlement.core.ProviderDriver
+import eu.darken.entitlement.core.ProviderReducer
+import eu.darken.entitlement.core.ProviderStatus
+import eu.darken.entitlement.core.ProviderStep
 import eu.darken.entitlement.core.Record
 import eu.darken.entitlement.core.RecordStorage
 import eu.darken.entitlement.core.Verdict
@@ -64,18 +75,23 @@ class RecordDataStoreTest {
         scope: CoroutineScope,
         migrations: List<DataMigration<Preferences>> = emptyList(),
         clock: () -> Long = { now },
-    ) = DataStoreRecordStorage(recordDataStore({ file }, migrations, Diagnostics(hooks), clock, scope), scope)
+        prefix: String = PLAY_PREFIX,
+    ): DataStoreRecordStorage {
+        val keys = StoredKeys(prefix)
+        return DataStoreRecordStorage(recordDataStore({ file }, keys, migrations, hooks, clock, scope), scope, keys)
+    }
 
     /** The library's DataStore on [file], closed afterwards so the next opener may use the file. */
     private suspend fun <T> library(
         file: File,
         migrations: List<DataMigration<Preferences>> = emptyList(),
         clock: () -> Long = { now },
+        prefix: String = PLAY_PREFIX,
         block: suspend (DataStoreRecordStorage) -> T,
     ): T {
         val job = SupervisorJob()
         return try {
-            block(storage(file, CoroutineScope(Dispatchers.IO + job), migrations, clock))
+            block(storage(file, CoroutineScope(Dispatchers.IO + job), migrations, clock, prefix))
         } finally {
             job.cancelAndJoin()
         }
@@ -110,18 +126,23 @@ class RecordDataStoreTest {
             override suspend fun cleanUp() {}
         }
 
-    /** A port that reports when the store first tries to connect, which it does only once hydration was applied. */
-    private fun signalling(port: FakePort, connecting: CompletableDeferred<Unit>) = object : BillingClientPort by port {
-        override fun newClient(onPurchasesUpdated: (PlayResult, List<Purchase>) -> Unit): BillingClientPort.Client =
-            port.newClient(onPurchasesUpdated).also { connecting.complete(Unit) }
-    }
+    /** A store whose provider does nothing but say that it started, which it does only once hydration was applied. */
+    private fun store(scope: CoroutineScope, storage: RecordStorage, started: CompletableDeferred<Unit>, retriesMs: List<Long>) =
+        EntitlementStore(
+            scope,
+            Engine(Policy(catalog, Source("test")), StartOnly),
+            object : ProviderDriver<Boolean> {
+                override fun run(effect: Effect, state: Boolean, post: (Input) -> Unit, scope: CoroutineScope, attempt: Attempt) =
+                    (effect == Started).also { if (it) started.complete(Unit) }
+            },
+            storage,
+            clock = { now },
+            hooks,
+            hydrationRetriesMs = retriesMs,
+            dispatcher = Dispatchers.Default,
+        )
 
     private fun graceNow(r: Record) = (r.verdict as? Verdict.Confirmed)?.let { now - it.at < catalog.graceMs(it.productId) } == true
-
-    @Test
-    fun `the file is today's settings_gplay`() {
-        assertEquals("settings_gplay", StorageOptions().name)
-    }
 
     @Test
     fun `no file reads as no history, and the first write creates a file the old app reads`() = io {
@@ -365,23 +386,20 @@ class RecordDataStoreTest {
     }
 
     @Test
-    fun `a first read that hangs doesn't hold back the connection to Play`() = io {
+    fun `a first read that hangs doesn't hold back the provider`() = io {
         val entered = CompletableDeferred<Unit>()
         val release = CompletableDeferred<Unit>()
-        val connecting = CompletableDeferred<Unit>()
+        val started = CompletableDeferred<Unit>()
         val job = SupervisorJob()
         val scope = CoroutineScope(Dispatchers.Default + job)
         try {
             val storage = storage(file(), CoroutineScope(Dispatchers.IO + job), listOf(hangingMigration(entered, release)))
-            val stack = PlayStack(
-                scope, CONFIG, signalling(FakePort(scope), connecting), storage, clock = { now }, hooks, FakeScheduler(),
-                main = Dispatchers.Default, dispatcher = Dispatchers.Default,
-            )
-            stack.start()
+            val store = store(scope, storage, started, retriesMs = listOf(60_000L))
+            store.start()
             entered.await()
-            withTimeout(10_000L) { connecting.await() } // after the store's 2 s bound on the read
+            withTimeout(10_000L) { started.await() } // after the store's 2 s bound on the read
             assertTrue(!release.isCompleted) // the read still hangs
-            assertTrue(!stack.store.snapshot().historyKnown)
+            assertTrue(!store.snapshot().historyKnown)
         } finally {
             release.complete(Unit)
             job.cancelAndJoin()
@@ -432,20 +450,17 @@ class RecordDataStoreTest {
 
                 override suspend fun write(record: Record) = real.write(record)
             }
-            val connecting = CompletableDeferred<Unit>()
-            val stack = PlayStack(
-                scope, CONFIG, signalling(FakePort(scope), connecting), gated, clock = { now }, hooks, FakeScheduler(),
-                main = Dispatchers.Default, hydrationRetriesMs = List(5) { 100L }, dispatcher = Dispatchers.Default,
-            )
-            stack.start()
+            val started = CompletableDeferred<Unit>()
+            val store = store(scope, gated, started, retriesMs = List(5) { 100L })
+            store.start()
             firstReadFailed.await()
-            connecting.await()
-            assertTrue(!stack.store.snapshot().historyKnown)
+            started.await()
+            assertTrue(!store.snapshot().historyKnown)
 
             f.delete()
             f.writeBytes(valid)
             retry.complete(Unit)
-            val recovered = stack.store.views.first { it.entitlement.isPro }
+            val recovered = store.views.first { it.entitlement.isPro }
             assertEquals(Entitlement.Pro(ProBasis.Grace(now - DAY + catalog.graceMs(SUB_ID))), recovered.entitlement)
             assertTrue(recovered.historyKnown)
         } finally {
@@ -454,19 +469,77 @@ class RecordDataStoreTest {
     }
 
     @Test
+    fun `the server's history and owner live under its own keys, and a Play file's keys mean nothing to it`() = io {
+        val server = RecordFile.SERVER.keyPrefix
+        val f = file(RecordFile.SERVER.name)
+        val record = Record(Verdict.Confirmed(now, "subscriber"), everProAt = now, owner = "installation-a")
+        library(f, prefix = server) {
+            it.write(record)
+            assertEquals(record, it.read())
+        }
+        oldApp(f) {
+            val raw = it.data.first().asMap().mapKeys { (key, _) -> key.name }
+            assertEquals("installation-a", raw["server.cache.owner"])
+            assertEquals(now, raw["server.cache.lastProAt"])
+            assertTrue(raw.keys.none { key -> key.startsWith("gplay.") })
+        }
+
+        val playHistory = file("restored")
+        oldApp(playHistory) { LegacyApp.confirm(it, SUB_ID, now - DAY) }
+        assertEquals(Record(), library(playHistory, prefix = server) { it.read() })
+    }
+
+    @Test
+    fun `a Play file never gets an owner key`() = io {
+        val f = file()
+        library(f) {
+            it.write(Record(Verdict.Confirmed(now - DAY, SUB_ID)))
+            it.write(Record(Verdict.Absent(now), everProAt = now - DAY))
+        }
+        oldApp(f) { assertTrue(it.data.first().asMap().keys.none { key -> key.name.endsWith(".owner") }) }
+    }
+
+    @Test
+    fun `a new owner's record keeps nothing of the previous owner's history`() = io {
+        val f = file(RecordFile.SERVER.name)
+        library(f, prefix = RecordFile.SERVER.keyPrefix) {
+            it.write(Record(Verdict.Confirmed(now - DAY, "subscriber"), everProAt = now - DAY, owner = "installation-a"))
+            it.write(Record(owner = "installation-b"))
+            assertEquals(Record(owner = "installation-b"), it.read())
+        }
+    }
+
+    @Test
+    fun `an owner of the wrong type makes the history unreadable, and the next write repairs it`() = io {
+        val f = file(RecordFile.SERVER.name)
+        oldApp(f) {
+            it.edit { prefs ->
+                prefs[longPreferencesKey("server.cache.lastProAt")] = now - DAY
+                prefs[longPreferencesKey("server.cache.owner")] = 3L
+            }
+        }
+        library(f, prefix = RecordFile.SERVER.keyPrefix) {
+            assertFailsWith<IOException> { it.read() }
+            it.write(Record(owner = "installation-b"))
+            assertEquals(Record(owner = "installation-b"), it.read())
+        }
+    }
+
+    @Test
     fun `one DataStore per file name in the process`() {
         val opener = RecordDataStores<Any>()
-        val first = opener.obtain(StorageOptions()) { Any() }
-        assertSame(first, opener.obtain(StorageOptions()) { error("opened twice") })
-        assertFailsWith<IllegalArgumentException> { opener.obtain(StorageOptions(sharedPrefsMigration = true)) { Any() } }
-        val other = opener.obtain(StorageOptions(name = "settings_other")) { Any() }
+        val first = opener.obtain(PLAY_FILE) { Any() }
+        assertSame(first, opener.obtain(PLAY_FILE) { error("opened twice") })
+        assertFailsWith<IllegalArgumentException> { opener.obtain(PLAY_FILE.copy(sharedPrefsMigration = true)) { Any() } }
+        assertFailsWith<IllegalArgumentException> { opener.obtain(PLAY_FILE.copy(keyPrefix = RecordFile.SERVER.keyPrefix)) { Any() } }
+        val other = opener.obtain(RecordFile.SERVER) { Any() }
         assertTrue(other !== first)
     }
 
     @Test
     fun `a storage name is a plain file name`() {
         for (name in listOf("", ".", "..", "./settings_gplay", "../settings_gplay", "a/b", "a\\b")) {
-            assertFailsWith<IllegalArgumentException>(name) { StorageOptions(name = name) }
+            assertFailsWith<IllegalArgumentException>(name) { RecordFile(name = name, keyPrefix = PLAY_PREFIX) }
         }
     }
 }

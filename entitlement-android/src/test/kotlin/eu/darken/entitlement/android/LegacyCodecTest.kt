@@ -1,4 +1,4 @@
-package eu.darken.entitlement.play
+package eu.darken.entitlement.android
 
 import eu.darken.entitlement.*
 import eu.darken.entitlement.core.*
@@ -71,5 +71,15 @@ class LegacyCodecTest {
         assertEquals(now - DAY, LegacyCodec.decode(keys).everProAt)
         assertIs<Verdict.Absent>(LegacyCodec.decode(keys).verdict)
         assertEquals(false, LegacyApp.grace(keys, now))
+    }
+
+    @Test
+    fun `the owner round-trips, and a new owner's record starts from no keys`() {
+        val a = LegacyCodec.encode(Record(Verdict.Confirmed(now - DAY, SUB_ID), everProAt = now - DAY, owner = "a"), LegacyKeys())
+        assertEquals("a", LegacyCodec.decode(a).owner)
+
+        assertEquals(LegacyKeys(owner = "b"), LegacyCodec.encode(Record(owner = "b"), a))
+        val absentForB = LegacyCodec.encode(Record(Verdict.Absent(now), owner = "b"), a)
+        assertEquals(Record(Verdict.Absent(now), owner = "b"), LegacyCodec.decode(absentForB))
     }
 }
