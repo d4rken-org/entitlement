@@ -51,7 +51,7 @@ data class ProviderStatus(
 data class ProviderUpdate(
     val answer: ProviderAnswer?,
     val status: ProviderStatus,
-    /** Whom the answer is about (a server's installation); null for a provider whose history has no owner. See [Record.owner]. */
+    /** Whom the answer is about; null for a provider whose history has no owner. See [Record.owner]. */
     val owner: String? = null,
 ) {
     fun checkCoherent() {

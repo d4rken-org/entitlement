@@ -16,10 +16,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlin.coroutines.CoroutineContext
 
-/**
- * A server as the only Pro authority: the shared policy over the answers a [ServerSource] reports. The history is
- * bound to the reporting owner (the installation), so a new installation starts without grace.
- */
+/** A server as the only Pro authority: the shared policy over the answers a [ServerSource] reports. */
 interface ServerEntitlements : ProDisplay, ProGate {
     /** The upgrade screen opened: the source re-checks if its own rules say so. */
     fun revalidate()
@@ -41,8 +38,10 @@ interface ServerEntitlements : ProDisplay, ProGate {
 
     companion object {
         /**
-         * Call once per process; the store starts at once. [storage] holds the history, with its owner. [config]
-         * lists the product ids the server grants; each gets the grace window of its type.
+         * Call once per process; the store starts at once and may call [source] before this returns. [config] lists the
+         * product ids the server grants; each gets the grace window of its type. [storage] keeps `Record.owner`. Until
+         * a report names the current owner, the stored history counts whoever it belongs to, so a storage that can
+         * tell should read another installation's history as empty.
          */
         fun create(
             scope: CoroutineScope,
@@ -87,7 +86,7 @@ interface ServerEntitlements : ProDisplay, ProGate {
     }
 }
 
-/** Every case carries the view from the step that applied the answering attempt, the same one the gates read. */
+/** [Answered] and [Failed] carry the view from the step that answered the request. */
 sealed interface RecheckResult {
     val view: EntitlementView
 
@@ -114,7 +113,12 @@ private class ServerEntitlementsImpl(
 
     override fun demand() = store.post(ServerInput.Demand)
 
-    override fun report(report: ServerReport) = store.post(ServerInput.Reported(report))
+    override fun report(report: ServerReport) {
+        // Applied later, on the owner: a list the source reuses after this call must not change what it reported.
+        val outcome = report.outcome
+        val owned = if (outcome is ServerOutcome.Grants) report.copy(outcome = ServerOutcome.Grants(outcome.grants.toList())) else report
+        store.post(ServerInput.Reported(owned))
+    }
 
     override suspend fun diagnostics(): String {
         val (state, view) = store.providerView() ?: return "server: unavailable (derive failed)"

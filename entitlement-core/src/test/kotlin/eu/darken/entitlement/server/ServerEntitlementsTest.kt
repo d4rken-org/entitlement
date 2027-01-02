@@ -9,6 +9,7 @@ import eu.darken.entitlement.Source
 import eu.darken.entitlement.core.DAY
 import eu.darken.entitlement.core.ForegroundSource
 import eu.darken.entitlement.core.Record
+import eu.darken.entitlement.core.RecordStorage
 import eu.darken.entitlement.core.TestHooks
 import eu.darken.entitlement.core.Verdict
 import kotlinx.coroutines.CompletableDeferred
@@ -79,12 +80,49 @@ class ServerEntitlementsTest {
     fun `reports that arrive while the history is being read all count`() = runTest {
         val read = CompletableDeferred<Record>()
         val entitlements = entitlements(storage = FakeStorage { read.await() })
-        entitlements.report(report(1, grants()))
+        val grants = mutableListOf(SUBSCRIBER)
+        entitlements.report(report(1, ServerOutcome.Grants(grants)))
+        grants.clear() // the source reuses its list: the report keeps what it said
         entitlements.report(report(2, TEMPORARY))
         runCurrent()
-        read.complete(Record(Verdict.Confirmed(now - DAY, SUBSCRIBER), everProAt = now - DAY, owner = "A"))
+        read.complete(Record())
         runCurrent()
-        assertEquals(Entitlement.Free(FreeBasis.ConfirmedAbsent), entitlements.snapshot().entitlement)
+        assertEquals(Entitlement.Pro(ProBasis.Grace(untilMs = now + 7 * DAY)), entitlements.snapshot().entitlement)
+    }
+
+    @Test
+    fun `a history that couldn't be read at first is still there for the retry`() = runTest {
+        var reads = 0
+        var stored = Record(Verdict.Confirmed(now - DAY, SUBSCRIBER), everProAt = now - DAY, owner = "A")
+        val storage = object : RecordStorage {
+            override suspend fun read(): Record = if (reads++ == 0) throw java.io.IOException("locked") else stored
+            override suspend fun write(record: Record) {
+                stored = record
+            }
+        }
+        val entitlements = ServerEntitlements.create(
+            backgroundScope, SERVER_CONFIG, TestHooks(), FakeSource(), storage, Source("server"), ForegroundSource.NONE,
+            { now }, EmptyCoroutineContext,
+        )
+        runCurrent()
+        entitlements.report(report(1, TEMPORARY, owner = "A"))
+        runCurrent()
+        advanceTimeBy(5_001L)
+        assertEquals(Entitlement.Pro(ProBasis.Grace(untilMs = now + 6 * DAY)), entitlements.snapshot().entitlement)
+    }
+
+    @Test
+    fun `a revocation still counts after a restart, before the source reports it again`() = runTest {
+        val storage = FakeStorage { Record(Verdict.Confirmed(now - DAY, SUBSCRIBER), everProAt = now - DAY, owner = "A") }
+        val first = entitlements(storage = storage)
+        first.report(report(1, REVOKED))
+        runCurrent()
+        assertIs<ProDecision.Denied>(first.decide())
+
+        val restarted = entitlements(storage = FakeStorage { storage.writes.last() })
+        restarted.report(report(1, TEMPORARY))
+        runCurrent()
+        assertIs<ProDecision.Denied>(restarted.decide())
     }
 
     // ---- requests ----
@@ -200,15 +238,19 @@ class ServerEntitlementsTest {
         runCurrent()
         assertEquals(2, source.revalidations.get())
 
+        entitlements.revalidate()
+        runCurrent()
+        assertEquals(3, source.revalidations.get())
+
         entitlements.report(report(1, grants(SUBSCRIBER)))
         runCurrent()
         now = start + hour
         advanceTimeBy(hour + 1)
-        assertEquals(2, source.revalidations.get())
+        assertEquals(3, source.revalidations.get())
 
         now = start + DAY
         advanceTimeBy(hour)
-        assertEquals(3, source.revalidations.get())
+        assertEquals(4, source.revalidations.get())
     }
 
     @Test

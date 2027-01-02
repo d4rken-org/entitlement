@@ -10,8 +10,9 @@ interface ServerSource {
     fun revalidate()
 
     /**
-     * Guarantees an attempt that starts after this call, even if nobody waits for it, and returns N: every attempt whose
-     * id is greater than N started after this call.
+     * Guarantees an attempt that starts after this call, even if nobody waits for it, and returns N: that attempt's id
+     * is greater than N, and so is only the id of an attempt that started after this call. E.g. the newest id allocated
+     * before the call, 0 if none.
      */
     fun demandFresh(): Long
 }
@@ -43,6 +44,9 @@ enum class FailureKind {
     /** The source can't ask yet (no installation, privacy not accepted, deletion running): grace applies. */
     NOT_READY,
 
-    /** The installation is revoked: Free at once, until a [ServerOutcome.Grants] report. */
+    /**
+     * The installation is revoked: Free at once, shown as unavailable until a [ServerOutcome.Grants] report. Its stored
+     * grace ends as with a Free answer.
+     */
     REVOKED,
 }

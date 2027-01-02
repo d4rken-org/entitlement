@@ -165,13 +165,17 @@ entitlements.report(ServerReport(attemptId, owner = installationId, ServerOutcom
 - `attemptId` is allocated when an attempt starts and increases within the process; the newest attempt wins, whatever
   order reports arrive in.
 - `owner` is the installation the request was made as. A report for another owner than the stored history's starts
-  an empty history, so a new installation gets no grace from an old one. A report without an owner keeps the stored history.
-- `Grants` with no configured product is Free and ends grace. `Failed(TEMPORARY)` and `Failed(NOT_READY)` withdraw the
-  live answer: grace applies for the configured window after the last confirmation. `Failed(REVOKED)` is Free at once
-  and stays so until a `Grants` report.
-- `demandFresh()` returns N such that every attempt with an id above N started after the call. `recheck()` waits for
-  that attempt; `demand()` asks for it without waiting. Both leave the attempt to the source, also when the caller
-  stops waiting.
+  an empty history, so a new installation gets no grace from an old one once it reports. Until then the stored history
+  counts, so the storage should read another installation's history as empty. A report without an owner keeps the
+  stored history.
+- A `Grants` report without a configured product is Free and ends grace. `Failed(TEMPORARY)` and `Failed(NOT_READY)`
+  withdraw the live answer: grace applies for the configured window after the last confirmation. `Failed(REVOKED)` is
+  Free at once, ends the stored grace and shows as unavailable until a `Grants` report.
+- `demandFresh()` returns N such that the attempt it guarantees, and only attempts that started after the call, have
+  an id above N. `recheck()` waits for that attempt; `demand()` asks for it without waiting. Both leave the attempt to
+  the source, also when the caller stops waiting.
+- The store may call the source before `create()` returns, from another thread, so the source reaches the instance
+  lazily (e.g. through a DI `Provider`).
 
 ## Tests in apps
 

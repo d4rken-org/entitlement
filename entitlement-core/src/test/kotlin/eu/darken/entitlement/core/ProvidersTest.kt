@@ -25,7 +25,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
 
-/** The same policy behind every provider: FOSS here; Play and the server provider in their own test files. */
+/** The policy behind the FOSS provider, and the provider contract. */
 @OptIn(ExperimentalCoroutinesApi::class)
 class ProvidersTest {
     private val now = 100 * DAY
