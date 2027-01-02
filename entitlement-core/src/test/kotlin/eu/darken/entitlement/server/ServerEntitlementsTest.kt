@@ -137,6 +137,26 @@ class ServerEntitlementsTest {
     // ---- requests ----
 
     @Test
+    fun `attempts that finish before the source returns its floor answer from the first of them`() = runTest {
+        lateinit var server: ServerEntitlements
+        val source = object : ServerSource {
+            override fun revalidate() = Unit
+            override fun demandFresh(): Long {
+                server.report(report(3, grants())) // started before the demand
+                server.report(report(5, grants(SUBSCRIBER)))
+                server.report(report(6, TEMPORARY))
+                return 4
+            }
+        }
+        server = entitlements(source)
+        val result = server.recheck()
+        assertIs<RecheckResult.Answered>(result)
+        assertEquals(Entitlement.Pro(ProBasis.Confirmed(listOf(SUBSCRIBER))), result.view.entitlement)
+        runCurrent()
+        assertEquals(Entitlement.Pro(ProBasis.Grace(untilMs = now + 7 * DAY)), server.snapshot().entitlement)
+    }
+
+    @Test
     fun `a recheck is answered by the first attempt that started after it`() = runTest {
         val source = FakeSource(floor = 10)
         val entitlements = entitlements(source)

@@ -68,10 +68,11 @@ interface ServerEntitlements : ProDisplay, ProGate {
             dispatcher: CoroutineContext,
         ): ServerEntitlements {
             require(config.products.isNotEmpty()) { "The server provider needs the product ids the server grants" }
+            val gate = DemandGate()
             val store = EntitlementStore(
                 scope,
                 Engine(Policy(PolicyCatalog.from(config), sourceName), ServerReducer(config.products.map { it.id }.toSet())),
-                ServerDriver(source),
+                ServerDriver(source, gate),
                 storage,
                 clock,
                 hooks,
@@ -81,12 +82,12 @@ interface ServerEntitlements : ProDisplay, ProGate {
             )
             store.start()
             foreground.register(store::revalidate)
-            return ServerEntitlementsImpl(store)
+            return ServerEntitlementsImpl(store, gate)
         }
     }
 }
 
-/** [Answered] and [Failed] carry the view from the step that answered the request. */
+/** [Answered] and [Failed] carry the view from the step that applied the answering attempt (or saw the source throw). */
 sealed interface RecheckResult {
     val view: EntitlementView
 
@@ -102,6 +103,7 @@ sealed interface RecheckResult {
 
 private class ServerEntitlementsImpl(
     private val store: EntitlementStore<ServerState>,
+    private val gate: DemandGate,
 ) : ServerEntitlements, ProDisplay by store, ProGate by store {
     override fun revalidate() = store.revalidate()
 
@@ -117,7 +119,7 @@ private class ServerEntitlementsImpl(
         // Applied later, on the owner: a list the source reuses after this call must not change what it reported.
         val outcome = report.outcome
         val owned = if (outcome is ServerOutcome.Grants) report.copy(outcome = ServerOutcome.Grants(outcome.grants.toList())) else report
-        store.post(ServerInput.Reported(owned))
+        gate.report(ServerInput.Reported(owned), store::post)
     }
 
     override suspend fun diagnostics(): String {

@@ -47,11 +47,6 @@ internal data class ServerState(
     val queued: List<Long?> = emptyList(),
     /** Requests whose demand the source hasn't confirmed yet. */
     val demanding: Set<Long> = emptySet(),
-    /**
-     * Attempts applied while [demanding] is not empty, oldest first: one may finish before its demand's floor arrives,
-     * and then it answers that demand.
-     */
-    val appliedWhileDemanding: List<Applied> = emptyList(),
     /** Request id to its floor: answered by the first applied attempt above the floor. */
     val waiters: Map<Long, Long> = emptyMap(),
     /** The newest applied attempt and how it ended. */
@@ -60,14 +55,7 @@ internal data class ServerState(
     /** Sticky until a report grants or answers Free: a revoked installation doesn't recover by itself. */
     val revoked: Boolean = false,
     val status: ProviderStatus = ProviderStatus(),
-) {
-    data class Applied(val attemptId: Long, val failure: FailureKind?, val status: ProviderStatus)
-
-    fun withoutDemand(requestId: Long): ServerState {
-        val left = demanding - requestId
-        return copy(demanding = left, appliedWhileDemanding = if (left.isEmpty()) emptyList() else appliedWhileDemanding)
-    }
-}
+)
 
 /**
  * The server provider's pure part. Every report the source delivers is one complete answer or one failure; the newest
@@ -89,27 +77,31 @@ internal class ServerReducer(private val productIds: Set<String>) : ProviderRedu
         ServerInput.Demand -> request(state, null)
         is Input.RefreshRequested -> request(state, input.requestId)
         is Input.RefreshCancelled -> ProviderStep(
-            state.withoutDemand(input.requestId).copy(
+            state.copy(
                 // Only the wait ends: a request not yet demanded is still demanded at start.
                 queued = state.queued.map { if (it == input.requestId) null else it },
+                demanding = state.demanding - input.requestId,
                 waiters = state.waiters - input.requestId,
             ),
         )
-        is ServerInput.Demanded -> if (input.requestId !in state.demanding) {
-            ProviderStep(state)
-        } else {
-            // Started after the demand, so applied while it was out: it answers now, from this step's state.
-            val first = state.appliedWhileDemanding.firstOrNull { it.attemptId > input.floor }
-            val next = state.withoutDemand(input.requestId)
-            if (first != null) {
-                ProviderStep(next, replies = listOf(reply(input.requestId, first.failure, first.status)))
-            } else {
-                ProviderStep(next.copy(waiters = next.waiters + (input.requestId to input.floor)))
-            }
+        is ServerInput.Demanded -> when {
+            input.requestId !in state.demanding -> ProviderStep(state)
+            // The driver's gate posts the floor before any report that arrived while the source was asked, so only a
+            // source that breaks the floor contract gets here: answer at once rather than never.
+            state.lastAttempt != null && state.lastAttempt > input.floor -> ProviderStep(
+                state.copy(demanding = state.demanding - input.requestId),
+                replies = listOf(reply(input.requestId, state.lastFailure, state.status)),
+            )
+            else -> ProviderStep(
+                state.copy(
+                    demanding = state.demanding - input.requestId,
+                    waiters = state.waiters + (input.requestId to input.floor),
+                ),
+            )
         }
         is ServerInput.DemandFailed -> if (input.requestId in state.demanding) {
             ProviderStep(
-                state.withoutDemand(input.requestId),
+                state.copy(demanding = state.demanding - input.requestId),
                 replies = listOf(reply(input.requestId, FailureKind.TEMPORARY, state.status)),
             )
         } else {
@@ -183,11 +175,6 @@ internal class ServerReducer(private val productIds: Set<String>) : ProviderRedu
             revoked = revoked,
             status = status,
             waiters = state.waiters - answered,
-            appliedWhileDemanding = if (state.demanding.isEmpty()) {
-                emptyList()
-            } else {
-                state.appliedWhileDemanding + ServerState.Applied(report.attemptId, failure, status)
-            },
         )
         val update = ProviderUpdate(answer, status, owner = report.owner)
         // Revocation ends the stored grace too, as a complete Free answer would, so a restart doesn't revive it before
@@ -212,7 +199,7 @@ internal class ServerReducer(private val productIds: Set<String>) : ProviderRedu
 
     /** The input that threw may have been the report a waiter needed: fail every open request rather than leave it. */
     override fun recover(state: ServerState, now: Long) = ProviderStep(
-        state.copy(waiters = emptyMap(), demanding = emptySet(), appliedWhileDemanding = emptyList()),
+        state.copy(waiters = emptyMap(), demanding = emptySet()),
         replies = (state.waiters.keys + state.demanding).map { reply(it, FailureKind.TEMPORARY, state.status) },
     )
 
@@ -220,17 +207,48 @@ internal class ServerReducer(private val productIds: Set<String>) : ProviderRedu
 }
 
 /** Asks the source; its answers come back as reports. A throwing source fails the waiting request at once. */
-internal class ServerDriver(private val source: ServerSource) : ProviderDriver<ServerState> {
+internal class ServerDriver(private val source: ServerSource, private val gate: DemandGate) : ProviderDriver<ServerState> {
     override fun run(effect: Effect, state: ServerState, post: (Input) -> Unit, scope: CoroutineScope, attempt: Attempt): Boolean {
         when (effect) {
             ServerEffect.Revalidate -> scope.launch { attempt { source.revalidate() } }
             is ServerEffect.DemandFresh -> scope.launch {
-                val floor = attempt { source.demandFresh() }
-                val id = effect.requestId ?: return@launch
-                post(if (floor != null) ServerInput.Demanded(id, floor) else ServerInput.DemandFailed(id))
+                gate.asking(post) {
+                    val floor = attempt { source.demandFresh() }
+                    effect.requestId?.let { id -> if (floor != null) ServerInput.Demanded(id, floor) else ServerInput.DemandFailed(id) }
+                }
             }
             else -> return false
         }
         return true
+    }
+}
+
+/**
+ * Holds reports back while the source is being asked for a floor and posts the floor first, so an attempt above the
+ * floor answers its request from the step that applies it. Reports keep their order.
+ */
+internal class DemandGate {
+    private var asking = 0
+    private val held = ArrayList<Input>()
+
+    fun report(input: Input, post: (Input) -> Unit) = synchronized(this) {
+        if (asking > 0) held += input else post(input)
+    }
+
+    /** Runs [ask]; posts what it returns, then every report held meanwhile once no other ask is running. */
+    suspend fun asking(post: (Input) -> Unit, ask: suspend () -> Input?) {
+        synchronized(this) { asking++ }
+        var result: Input? = null
+        try {
+            result = ask()
+        } finally {
+            synchronized(this) {
+                result?.let(post)
+                if (--asking == 0) {
+                    held.forEach(post)
+                    held.clear()
+                }
+            }
+        }
     }
 }

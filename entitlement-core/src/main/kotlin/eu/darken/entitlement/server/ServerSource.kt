@@ -12,7 +12,7 @@ interface ServerSource {
     /**
      * Guarantees an attempt that starts after this call, even if nobody waits for it, and returns N: that attempt's id
      * is greater than N, and so is only the id of an attempt that started after this call. E.g. the newest id allocated
-     * before the call, 0 if none.
+     * before the call, 0 if none. Reports that arrive while it runs are applied after it returns.
      */
     fun demandFresh(): Long
 }
