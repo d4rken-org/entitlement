@@ -45,7 +45,6 @@ dependencies {
     implementation(libs.billing)
     // The worker shim's runAckWork takes and returns WorkManager types.
     api(libs.work.runtime.ktx)
-    implementation(libs.datastore.preferences)
 
     testImplementation(kotlin("test-junit5"))
     testImplementation(libs.kotlinx.coroutines.test)

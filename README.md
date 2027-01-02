@@ -9,8 +9,8 @@ decides Pro.
 | Artifact | Platform | Contents |
 |---|---|---|
 | `entitlement-core` | JVM | Policy core, the store, display and decision APIs, the FOSS and server adapters, test fakes |
-| `entitlement-android` | Android | Main-process check, foreground re-checks, `FossEntitlements.create(context, ...)` |
-| `entitlement-play` | Android | Play Billing provider: connection, lookups, acknowledgements and their WorkManager safety net, purchase flow, DataStore record storage |
+| `entitlement-android` | Android | Main-process check, foreground re-checks, DataStore history storage, `FossEntitlements.create(context, ...)`, `ServerEntitlements.create(context, ...)` |
+| `entitlement-play` | Android | Play Billing provider: connection, lookups, acknowledgements and their WorkManager safety net, purchase flow |
 
 A FOSS build depends on `entitlement-android` only (it brings `entitlement-core`) and resolves no Play artifact.
 
@@ -149,13 +149,14 @@ implements `ServerSource`; the library never calls the network:
 
 ```kotlin
 val entitlements = ServerEntitlements.create(
-    scope = appScope,
+    context = app,
+    appScope = appScope,                  // lives as long as the process
     config = EntitlementConfig(
         products = listOf(ProProduct("feeder", ProductType.SUBSCRIPTION), ProProduct("subscriber", ProductType.SUBSCRIPTION)),
     ),
     hooks = hooks,
-    source = source,          // revalidate(), demandFresh()
-    storage = storage,        // the history, with its owner
+    source = source,                      // revalidate(), demandFresh()
+    storage = RecordStorages.dataStore(app, hooks), // entitlement_server, server.cache.* keys, with the owner
 )
 
 // In the source, once per finished attempt, in a finally:
@@ -176,6 +177,11 @@ entitlements.report(ServerReport(attemptId, owner = installationId, ServerOutcom
   the source, also when the caller stops waiting.
 - The store may call the source before `create()` returns, from another thread, so the source reaches the instance
   lazily (e.g. through a DI `Provider`).
+- `ServerEntitlements.create(context, ...)` is in `entitlement-android`: call it once. Outside the main process it
+  returns an inert instance that never calls the source or reads the storage. The pure JVM `create(scope, ...)` in
+  `entitlement-core` takes any `RecordStorage`. `RecordStorages.dataStore(context, hooks, file)` opens one DataStore per
+  file name in the process. Exclude the server history file from backup like the app's other server-bound stores: a
+  restored device is a new installation.
 
 ## Tests in apps
 

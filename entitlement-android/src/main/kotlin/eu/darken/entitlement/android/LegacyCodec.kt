@@ -1,17 +1,19 @@
-package eu.darken.entitlement.play
+package eu.darken.entitlement.android
 
 import eu.darken.entitlement.core.Record
 import eu.darken.entitlement.core.Verdict
 
 /**
- * The four legacy `settings_gplay` keys (0 / "" when absent): `gplay.cache.lastProAt`, `gplay.cache.lastProSku`,
- * `gplay.cache.lastAbsentAt`, `gplay.cache.proUnconfirmedAt`.
+ * The record's keys under a file's prefix (0 / "" / null when absent), e.g. for Play's `settings_gplay`:
+ * `gplay.cache.lastProAt`, `gplay.cache.lastProSku`, `gplay.cache.lastAbsentAt`, `gplay.cache.proUnconfirmedAt`, and
+ * `gplay.cache.owner`, which a provider without owners never writes.
  */
 internal data class LegacyKeys(
     val lastProAt: Long = 0L,
     val lastProSku: String = "",
     val lastAbsentAt: Long = 0L,
     val proUnconfirmedAt: Long = 0L,
+    val owner: String? = null,
 )
 
 /**
@@ -25,7 +27,8 @@ internal data class LegacyKeys(
  * | Absent(t)        | unchanged              | max(t, lastProAt), never below before |
  * | None             | unchanged              | unchanged                             |
  *
- * lastProAt survives an absence on purpose: it is the "this install once confirmed Pro" bit (`everProAt`).
+ * lastProAt survives an absence on purpose: it is the "this install once confirmed Pro" bit (`everProAt`). The owner is
+ * stored as it is.
  */
 internal object LegacyCodec {
 
@@ -35,11 +38,13 @@ internal object LegacyCodec {
             keys.lastAbsentAt > 0 -> Verdict.Absent(keys.lastAbsentAt)
             else -> Verdict.None
         }
-        return Record(verdict, keys.proUnconfirmedAt, everProAt = keys.lastProAt)
+        return Record(verdict, keys.proUnconfirmedAt, everProAt = keys.lastProAt, owner = keys.owner)
     }
 
-    fun encode(record: Record, previous: LegacyKeys): LegacyKeys {
-        val base = previous.copy(proUnconfirmedAt = record.unconfirmedSince)
+    fun encode(record: Record, stored: LegacyKeys): LegacyKeys {
+        // Another owner's keys are not this record's history: B's empty record must not decode as A's confirmation.
+        val previous = if (record.owner == stored.owner) stored else LegacyKeys()
+        val base = previous.copy(proUnconfirmedAt = record.unconfirmedSince, owner = record.owner)
         return when (val v = record.verdict) {
             Verdict.None -> base
             is Verdict.Confirmed -> base.copy(

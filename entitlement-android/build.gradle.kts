@@ -41,6 +41,7 @@ kotlin {
 dependencies {
     api(project(":entitlement-core"))
     implementation(libs.lifecycle.process)
+    implementation(libs.datastore.preferences)
 
     testImplementation(kotlin("test-junit5"))
     testImplementation(libs.kotlinx.coroutines.test)

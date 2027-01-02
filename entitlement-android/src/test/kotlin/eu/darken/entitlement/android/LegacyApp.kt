@@ -1,4 +1,4 @@
-package eu.darken.entitlement.play
+package eu.darken.entitlement.android
 
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
@@ -11,7 +11,7 @@ import kotlinx.coroutines.flow.first
 
 /**
  * A model of the pre-library apps' reader and writers of the legacy keys, in memory and as DataStore transactions.
- * Its keys are spelled out here, not taken from [StoredKeys], so a renamed key fails the compatibility tests.
+ * Its keys are spelled out here, not derived from [StoredKeys], so a renamed key fails the compatibility tests.
  */
 internal object LegacyApp {
     private val catalog = PolicyCatalog.from(CONFIG)
