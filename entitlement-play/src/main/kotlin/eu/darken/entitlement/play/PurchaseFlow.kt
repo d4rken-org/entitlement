@@ -59,7 +59,7 @@ internal class PurchaseFlow(
 
     suspend fun purchaseStatus(target: ProProduct, timeoutMs: Long): PurchaseCheck {
         misuse(target, null, launching = false)?.let { return PurchaseCheck.CouldNotVerify(it) }
-        return purchaseCheck(target, store.refresh(timeoutMs))
+        return purchaseCheck(target, store.refresh(timeoutMs), config.products)
     }
 
     /** Every product the app sells: one-time products, and subscriptions with configured offers. */
@@ -102,7 +102,7 @@ internal class PurchaseFlow(
     }
 
     private suspend fun launchHolding(activity: Activity, launch: SheetLaunch): LaunchResult {
-        val check = purchaseCheck(launch.product, store.refresh(timings.launchCheckMs))
+        val check = purchaseCheck(launch.product, store.refresh(timings.launchCheckMs), config.products)
         if (check != PurchaseCheck.Clear) return LaunchResult.Blocked(check)
         armLaunchWatch()
         val ready = when (val prepared = withTimeoutOrNull(timings.launchMs) { prepare(launch) }) {
@@ -188,7 +188,7 @@ internal class PurchaseFlow(
         // Play said something is owned since the check, and the silent lookup hasn't told the view yet.
         if (state.reconciling != null) return Committed.Done(LaunchResult.AlreadyBusy)
         // What the owner learned since the check counts too: a purchase or pending payment that arrived meanwhile.
-        blockers(launch.product, view).let { if (it != PurchaseCheck.Clear) return Committed.Done(LaunchResult.Blocked(it)) }
+        blockers(launch.product, view, config.products).let { if (it != PurchaseCheck.Clear) return Committed.Done(LaunchResult.Blocked(it)) }
         // A screen closed during the preparation; the user starts again from the one that replaced it.
         if (!connection.client.canHost(activity)) return Committed.Done(LaunchResult.Cancelled)
         val startSeq = state.seq
@@ -339,26 +339,28 @@ internal fun productOffers(product: ProProduct, details: Details?): List<Product
  * The purchase check, first match wins. [report] null: the lookup didn't answer in time. What the lookup itself
  * confirmed counts as much as the view it committed.
  */
-internal fun purchaseCheck(target: ProProduct, report: LookupReport?): PurchaseCheck {
+internal fun purchaseCheck(target: ProProduct, report: LookupReport?, products: List<ProProduct>): PurchaseCheck {
     if (report == null) return PurchaseCheck.CouldNotVerify(BillingFailure.Timeout)
     if (!report.isComplete) return PurchaseCheck.CouldNotVerify(report.failure.toBillingFailure())
-    return blockers(target, report.view, report.pendingProducts.isNotEmpty(), report.confirmedProducts)
+    return blockers(target, report.view, products, report.pendingProducts.isNotEmpty(), report.confirmedProducts)
 }
 
 /**
- * What [v] says against buying [target] (D13): a subscriber whose subscription no longer renews may still buy the
- * one-time product. [pending] and [confirmed]: a lookup's own findings beyond [v].
+ * What [v] says against buying [target] (D13): a subscriber whose subscription no longer renews may still buy a
+ * one-time product, but no one-time product is sold twice, e.g. a new lifetime id to the owner of a legacy one.
+ * [pending] and [confirmed]: a lookup's own findings beyond [v], [confirmed] typed by [products].
  */
 internal fun blockers(
     target: ProProduct,
     v: EntitlementView,
+    products: List<ProProduct>,
     pending: Boolean = false,
     confirmed: List<String> = emptyList(),
 ): PurchaseCheck {
-    val ownedKnown = v.owned.mapNotNull { it.product?.id } + confirmed
+    val ownedKnown = v.owned.mapNotNull { it.product } + confirmed.mapNotNull { id -> products.find { it.id == id } }
     return when {
         pending || v.pending.any { it.product != null } -> PurchaseCheck.PaymentPending
-        target.type == ProductType.ONE_TIME && target.id in ownedKnown -> PurchaseCheck.AlreadyPro(v)
+        target.type == ProductType.ONE_TIME && ownedKnown.any { it.type == ProductType.ONE_TIME } -> PurchaseCheck.AlreadyPro(v)
         target.type == ProductType.SUBSCRIPTION && ownedKnown.isNotEmpty() -> PurchaseCheck.AlreadyPro(v)
         v.hasAutoRenewing -> PurchaseCheck.RenewingSubscription
         else -> PurchaseCheck.Clear

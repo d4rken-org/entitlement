@@ -39,6 +39,8 @@ import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertTrue
 
+private const val LEGACY_IAP_ID = "upgrade.premium"
+
 @OptIn(ExperimentalCoroutinesApi::class)
 class PurchaseFlowTest {
     private val now = 100 * DAY
@@ -287,44 +289,55 @@ class PurchaseFlowTest {
     private fun ownedSub(autoRenewing: Boolean) = OwnedPurchase(listOf(SUB_ID), sub, 0L, autoRenewing, acknowledged = true)
     private val renewingLegacy = OwnedPurchase(listOf("legacy.other"), null, 0L, autoRenewing = true, acknowledged = true)
 
+    /** No longer sold, still Pro. */
+    private val legacyIap = ProProduct(LEGACY_IAP_ID, ONE_TIME)
+
+    private fun check(target: ProProduct, report: LookupReport?) = purchaseCheck(target, report, config.products + legacyIap)
+
     @Test
     fun `the purchase check, first match wins`() {
-        assertEquals(PurchaseCheck.CouldNotVerify(BillingFailure.Timeout), purchaseCheck(iap, null))
-        assertEquals(PurchaseCheck.CouldNotVerify(BillingFailure.Network), purchaseCheck(iap, report(view(), complete = false, confirmed = listOf(SUB_ID))))
-        assertEquals(PurchaseCheck.CouldNotVerify(BillingFailure.Network), purchaseCheck(iap, report(view(), complete = false, confirmed = listOf(IAP_ID))))
+        assertEquals(PurchaseCheck.CouldNotVerify(BillingFailure.Timeout), check(iap, null))
+        assertEquals(PurchaseCheck.CouldNotVerify(BillingFailure.Network), check(iap, report(view(), complete = false, confirmed = listOf(SUB_ID))))
+        assertEquals(PurchaseCheck.CouldNotVerify(BillingFailure.Network), check(iap, report(view(), complete = false, confirmed = listOf(IAP_ID))))
         val waiting = view(owned = listOf(ownedSub(true)), pending = listOf(PendingPayment(listOf(IAP_ID), iap)))
-        assertEquals(PurchaseCheck.PaymentPending, purchaseCheck(sub, report(waiting)))
-        assertEquals(PurchaseCheck.PaymentPending, purchaseCheck(sub, report(view(), pending = listOf(IAP_ID))))
+        assertEquals(PurchaseCheck.PaymentPending, check(sub, report(waiting)))
+        assertEquals(PurchaseCheck.PaymentPending, check(sub, report(view(), pending = listOf(IAP_ID))))
         // An unknown product's pending payment locks nothing.
-        assertEquals(PurchaseCheck.Clear, purchaseCheck(sub, report(view(pending = listOf(PendingPayment(listOf("x"), null))))))
+        assertEquals(PurchaseCheck.Clear, check(sub, report(view(pending = listOf(PendingPayment(listOf("x"), null))))))
         // A subscription that no longer renews: the subscriber may switch to the one-time product, not subscribe again.
         val owner = view(owned = listOf(ownedSub(false)))
-        assertEquals(PurchaseCheck.Clear, purchaseCheck(iap, report(owner)))
-        assertEquals(PurchaseCheck.AlreadyPro(owner), purchaseCheck(sub, report(owner)))
-        assertEquals(PurchaseCheck.AlreadyPro(view()), purchaseCheck(sub, report(view(), confirmed = listOf(SUB_ID))))
-        assertEquals(PurchaseCheck.Clear, purchaseCheck(iap, report(view(), confirmed = listOf(SUB_ID))))
+        assertEquals(PurchaseCheck.Clear, check(iap, report(owner)))
+        assertEquals(PurchaseCheck.AlreadyPro(owner), check(sub, report(owner)))
+        assertEquals(PurchaseCheck.AlreadyPro(view()), check(sub, report(view(), confirmed = listOf(SUB_ID))))
+        assertEquals(PurchaseCheck.Clear, check(iap, report(view(), confirmed = listOf(SUB_ID))))
         // The one-time product owned blocks both.
         val lifetime = view(owned = listOf(OwnedPurchase(listOf(IAP_ID), iap, 0L, autoRenewing = false, acknowledged = true)))
-        assertEquals(PurchaseCheck.AlreadyPro(lifetime), purchaseCheck(iap, report(lifetime)))
-        assertEquals(PurchaseCheck.AlreadyPro(lifetime), purchaseCheck(sub, report(lifetime)))
-        assertEquals(PurchaseCheck.AlreadyPro(view()), purchaseCheck(iap, report(view(), confirmed = listOf(IAP_ID))))
-        // Only the target itself: another one-time product owned doesn't block it.
-        val otherLifetime = view(owned = listOf(OwnedPurchase(listOf("other.iap"), ProProduct("other.iap", ONE_TIME), 0L, false, true)))
-        assertEquals(PurchaseCheck.Clear, purchaseCheck(iap, report(otherLifetime)))
+        assertEquals(PurchaseCheck.AlreadyPro(lifetime), check(iap, report(lifetime)))
+        assertEquals(PurchaseCheck.AlreadyPro(lifetime), check(sub, report(lifetime)))
+        assertEquals(PurchaseCheck.AlreadyPro(view()), check(iap, report(view(), confirmed = listOf(IAP_ID))))
+        // Any known one-time product owned blocks a one-time target: the owner of a legacy id isn't sold the new one.
+        val legacyLifetime = view(owned = listOf(OwnedPurchase(listOf(LEGACY_IAP_ID), legacyIap, 0L, false, true)))
+        assertEquals(PurchaseCheck.AlreadyPro(legacyLifetime), check(iap, report(legacyLifetime)))
+        assertEquals(PurchaseCheck.AlreadyPro(legacyLifetime), check(sub, report(legacyLifetime)))
+        assertEquals(PurchaseCheck.AlreadyPro(view()), check(iap, report(view(), confirmed = listOf(LEGACY_IAP_ID))))
+        // A product the app doesn't know blocks nothing unless it renews.
+        val unknownLifetime = view(owned = listOf(OwnedPurchase(listOf("other.iap"), null, 0L, false, true)))
+        assertEquals(PurchaseCheck.Clear, check(iap, report(unknownLifetime)))
+        assertEquals(PurchaseCheck.Clear, check(iap, report(view(), confirmed = listOf("other.iap"))))
         // Anything that renews, unknown products included, blocks either target.
         val legacyRenews = view(owned = listOf(renewingLegacy))
-        assertEquals(PurchaseCheck.RenewingSubscription, purchaseCheck(iap, report(legacyRenews)))
-        assertEquals(PurchaseCheck.RenewingSubscription, purchaseCheck(sub, report(legacyRenews)))
+        assertEquals(PurchaseCheck.RenewingSubscription, check(iap, report(legacyRenews)))
+        assertEquals(PurchaseCheck.RenewingSubscription, check(sub, report(legacyRenews)))
         val renewingOwner = view(owned = listOf(ownedSub(true)))
-        assertEquals(PurchaseCheck.RenewingSubscription, purchaseCheck(iap, report(renewingOwner)))
-        assertEquals(PurchaseCheck.AlreadyPro(renewingOwner), purchaseCheck(sub, report(renewingOwner)))
-        assertEquals(PurchaseCheck.Clear, purchaseCheck(iap, report(view())))
-        assertEquals(PurchaseCheck.Clear, purchaseCheck(sub, report(view())))
+        assertEquals(PurchaseCheck.RenewingSubscription, check(iap, report(renewingOwner)))
+        assertEquals(PurchaseCheck.AlreadyPro(renewingOwner), check(sub, report(renewingOwner)))
+        assertEquals(PurchaseCheck.Clear, check(iap, report(view())))
+        assertEquals(PurchaseCheck.Clear, check(sub, report(view())))
         // Owned says more than renewing; a pending payment says more than both.
         val lifetimeAndLegacy = view(owned = listOf(lifetime.owned.single(), renewingLegacy))
-        assertEquals(PurchaseCheck.AlreadyPro(lifetimeAndLegacy), purchaseCheck(iap, report(lifetimeAndLegacy)))
+        assertEquals(PurchaseCheck.AlreadyPro(lifetimeAndLegacy), check(iap, report(lifetimeAndLegacy)))
         val legacyAndWaiting = view(owned = listOf(renewingLegacy), pending = listOf(PendingPayment(listOf(IAP_ID), iap)))
-        assertEquals(PurchaseCheck.PaymentPending, purchaseCheck(iap, report(legacyAndWaiting)))
+        assertEquals(PurchaseCheck.PaymentPending, check(iap, report(legacyAndWaiting)))
     }
 
     @Test
@@ -582,6 +595,29 @@ class PurchaseFlowTest {
         }
         val result = s.billing.launch(activity, iap, null)
         assertEquals(PurchaseCheck.RenewingSubscription, (result as LaunchResult.Blocked).check)
+        assertTrue(s.edge.launched.isEmpty())
+    }
+
+    @Test
+    fun `an owned legacy one-time product blocks buying the current one`() = runTest {
+        val s = setup(config = EntitlementConfig(config.products + legacyIap)) {
+            answers[ONE_TIME] = { PlayResult.OK to listOf(owned(LEGACY_IAP_ID)) }
+        }
+        assertIs<PurchaseCheck.AlreadyPro>(s.billing.purchaseStatus(iap))
+        assertIs<PurchaseCheck.AlreadyPro>((s.billing.launch(activity, iap, null) as LaunchResult.Blocked).check)
+        assertTrue(s.edge.launched.isEmpty())
+    }
+
+    @Test
+    fun `a legacy one-time purchase that arrives after the check blocks the sheet`() = runTest {
+        val s = setup(config = EntitlementConfig(config.products + legacyIap))
+        s.edge.detailsAnswers[ONE_TIME] = { ids ->
+            s.edge.purchase(owned(LEGACY_IAP_ID))
+            delay(1L)
+            PlayResult.OK to DetailsAnswer(s.edge.catalogue.filter { it.productId in ids })
+        }
+        val result = s.billing.launch(activity, iap, null)
+        assertIs<PurchaseCheck.AlreadyPro>((result as LaunchResult.Blocked).check)
         assertTrue(s.edge.launched.isEmpty())
     }
 

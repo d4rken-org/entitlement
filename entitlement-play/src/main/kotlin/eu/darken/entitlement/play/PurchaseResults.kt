@@ -8,7 +8,10 @@ import eu.darken.entitlement.ProProduct
 sealed interface PurchaseCheck {
     data object Clear : PurchaseCheck
 
-    /** Owned in the current answer: the one-time target itself, or for a subscription target any known Pro product. */
+    /**
+     * Owned in the current answer: for a one-time target any known one-time product (a legacy one included), for a
+     * subscription target any known Pro product.
+     */
     data class AlreadyPro(val view: EntitlementView) : PurchaseCheck
 
     /** A subscription, known or not, still renews: buying the target as well bills twice. */
