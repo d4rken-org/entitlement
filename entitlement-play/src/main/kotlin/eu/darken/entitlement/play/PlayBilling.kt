@@ -44,7 +44,11 @@ interface PlayBilling : ProDisplay, ProGate {
     /** Explicit Restore: a fresh lookup, mapped to what the user is told. */
     suspend fun restore(timeoutMs: Long = 15_000L): RestoreResult
 
-    /** What the upgrade screen can sell, priced by Play: one-time products, and subscriptions' configured offers. */
+    /**
+     * What the upgrade screen can sell, priced by Play: one-time products, and subscriptions' configured offers. While
+     * the connection's last failure was BILLING_UNAVAILABLE, fails at once with [BillingFailure.Unavailable] and asks
+     * for a new connection, which a later call uses.
+     */
     suspend fun offers(timeoutMs: Long = 15_000L): OffersResult
 
     /** The check [launch] runs for [target], from a fresh lookup: for showing why a buy button is locked. */

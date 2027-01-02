@@ -90,9 +90,12 @@ data class PurchaseOutcome(val launchId: Long?, val kind: Kind) {
         data object Cancelled : Kind
 
         /**
-         * Play said the product is already owned; a silent lookup is reconciling it. While it runs, [PlayBilling.busy]
-         * is [BusyState.Restoring] with the named launch's product, unless another launch is in flight or
-         * [PurchaseOutcome.launchId] is null. The outcome can be collected after the lookup finished.
+         * Play said the product is already owned, and the silent lookup that followed found it, owned or with a
+         * pending payment: the views show which. The outcome arrives once that lookup finished; while it runs,
+         * [PlayBilling.busy] is [BusyState.Restoring] with the named launch's product, unless another launch is in
+         * flight or [PurchaseOutcome.launchId] is null. If the lookup didn't find it, the outcome is [Failed] instead:
+         * [BillingFailure.OwnershipMismatch] after a complete answer without it (typically another Google account), else
+         * why the lookup failed.
          */
         data object AlreadyOwned : Kind
 
