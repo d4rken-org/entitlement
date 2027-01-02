@@ -171,9 +171,10 @@ class Policy(private val catalog: PolicyCatalog, private val source: Source) {
         if (update.owner != null && update.owner != s.record.owner) {
             val reset = Record(owner = update.owner)
             next = next.copy(record = reset, lastOwnershipCheckAt = 0L)
-            if (s.hydrationFailed && s.record.verdict == Verdict.None && !s.storedSuperseded) {
+            if (s.hydrationFailed && s.record.verdict == Verdict.None && s.record.owner == null) {
                 // Unread history that nothing in this process replaced may be this owner's own: the placeholder takes
-                // the owner without a write, so the retried read still finds it.
+                // the owner without a write, so the retried read still finds it. Only the first owner: after B, A's
+                // return starts empty, as it would have with the history read.
                 before = s.copy(record = reset)
             } else if (s.hydrationFailed) {
                 // Written, and the stored history no longer applies. A held partial confirmation was the replaced owner's.
@@ -243,7 +244,8 @@ class Policy(private val catalog: PolicyCatalog, private val source: Source) {
             record = Record(
                 verdict = verdict,
                 unconfirmedSince = if (fresh) input.record.unconfirmedSince else s.record.unconfirmedSince,
-                everProAt = maxOf(s.record.everProAt, input.record.everProAt),
+                // A confirmation in this process is the latest, even against a stored one dated after it.
+                everProAt = s.record.everProAt.takeIf { it > 0L } ?: input.record.everProAt,
                 owner = s.record.owner ?: input.record.owner,
             ),
         )
@@ -332,10 +334,12 @@ class Policy(private val catalog: PolicyCatalog, private val source: Source) {
             verdict is Verdict.Confirmed -> Entitlement.Free(FreeBasis.HistoryExpired)
             else -> Entitlement.Free(FreeBasis.NoHistory)
         }
+        // Free only because the confirmation is dated after now: no history a gate may deny on.
+        val notYet = graceStartsAt(s, now) != null
         return EntitlementView(
             entitlement = entitlement,
             settled = st.settled,
-            historyKnown = s.hydrated && (!s.hydrationFailed || verdict != Verdict.None || s.storedSuperseded),
+            historyKnown = s.hydrated && (!s.hydrationFailed || verdict != Verdict.None || s.storedSuperseded) && !notYet,
             owned = st.owned.map {
                 OwnedPurchase(it.productIds, catalog.productOf(it.productIds), it.since, it.autoRenewing, it.acknowledged)
             },
@@ -345,6 +349,18 @@ class Policy(private val catalog: PolicyCatalog, private val source: Source) {
             graceHintSinceMs = s.record.unconfirmedSince.takeIf { it > 0L },
             source = source,
         )
+    }
+
+    /**
+     * When a confirmation dated after [now] starts its grace window, if nothing else decides the answer: [derive]
+     * changes then without an input. Until then the answer is Free only because of that date.
+     */
+    fun graceStartsAt(s: PolicyState, now: Long): Long? {
+        val v = s.record.verdict as? Verdict.Confirmed ?: return null
+        val st = s.status
+        if (!s.hydrated || !st.localReady || st.liveProducts.isNotEmpty() || st.unavailable || st.liveAbsent) return null
+        if (catalog.kindOf(v.productId) == Kind.PERMANENT || catalog.graceMs(v.productId) <= 0L) return null
+        return v.at.takeIf { it > now }
     }
 
     companion object {

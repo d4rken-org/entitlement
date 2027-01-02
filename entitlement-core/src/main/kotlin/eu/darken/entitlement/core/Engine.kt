@@ -28,6 +28,8 @@ class Engine<S>(private val policy: Policy, private val provider: ProviderReduce
 
     fun derive(state: EngineState<S>, now: Long): EntitlementView = policy.derive(state.policy, now)
 
+    fun graceStartsAt(state: EngineState<S>, now: Long): Long? = policy.graceStartsAt(state.policy, now)
+
     private inner class Run(state: EngineState<S>, private val now: Long) {
         var policyState = state.policy
         var providerState = state.provider

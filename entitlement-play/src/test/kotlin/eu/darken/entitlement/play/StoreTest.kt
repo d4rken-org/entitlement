@@ -157,6 +157,16 @@ class StoreTest {
     }
 
     @Test
+    fun `grace from a confirmation dated after now starts on its own`() = runTest {
+        val edge = FakePort(backgroundScope)
+        val store = store(edge, FakeStorage(confirmedAt(base + 10 * 60_000L)))
+        assertEquals(Entitlement.Free(FreeBasis.HistoryExpired), store.views.value.entitlement)
+        advanceTimeBy(10 * 60_000L + 1_000L) // well before the hourly tick
+        runCurrent()
+        assertIs<ProBasis.Grace>((store.views.value.entitlement as Entitlement.Pro).basis)
+    }
+
+    @Test
     fun `one-time purchase grace ends on its own after 30 days`() = runTest {
         val edge = FakePort(backgroundScope)
         val store = store(edge, FakeStorage(confirmedAt(base - 29 * DAY, IAP_ID)))

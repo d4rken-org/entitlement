@@ -15,7 +15,7 @@ class PolicyResetTest {
 
     private fun Policy.Step.persisted() = effects.filterIsInstance<Effect.Persist>().map { it.record }
 
-    private fun partial(owner: String) = Input.Update(
+    private fun partial(owner: String?) = Input.Update(
         ProviderUpdate(
             ProviderAnswer.Confirmed(listOf(SUB_ID), complete = false),
             ProviderStatus(liveProducts = listOf(SUB_ID), settled = true),
@@ -42,6 +42,29 @@ class PolicyResetTest {
         val recovered = reset.state.step(Input.HistoryRecovered(stored))
         assertEquals(mine, recovered.state.record)
         assertEquals(listOf(mine), recovered.persisted())
+    }
+
+    @Test
+    fun `a reset without an answer drops the held partial confirmation and is written at once`() {
+        val unread = PolicyState().step(Input.Hydrated(Record(), readFailed = true)).state
+        val held = unread.step(partial("A")).state
+        val reset = held.step(Input.Update(ProviderUpdate(ProviderAnswer.TemporaryFailure, ProviderStatus(settled = true), "B")))
+        assertFalse(reset.state.heldPartial)
+        assertTrue(reset.state.storedSuperseded)
+        assertEquals(listOf(Record(owner = "B")), reset.persisted())
+        // Known to be empty, though the file is still unread.
+        assertEquals(0L, reset.state.knownEverProAt)
+        assertTrue(policy.derive(reset.state, now).historyKnown)
+        assertEquals(emptyList(), reset.state.step(Input.HistoryUnrecoverable).persisted())
+    }
+
+    @Test
+    fun `a recovered history dated after this process's confirmation doesn't replace it`() {
+        val unread = PolicyState().step(Input.Hydrated(Record(), readFailed = true)).state
+        val held = unread.step(partial(null)).state
+        assertEquals(now, held.knownEverProAt)
+        val stored = Record(Verdict.Confirmed(now + DAY, SUB_ID), everProAt = now + DAY)
+        assertEquals(now, held.step(Input.HistoryRecovered(stored)).state.knownEverProAt)
     }
 
     @Test
