@@ -84,6 +84,11 @@ class EntitlementStore<S>(
 
     override val views: StateFlow<EntitlementView> = _view.asStateFlow()
 
+    private val _knownEverProAt = MutableStateFlow<Long?>(null)
+
+    /** [PolicyState.knownEverProAt] as of the latest step. */
+    val knownEverProAt: StateFlow<Long?> = _knownEverProAt.asStateFlow()
+
     private val started = AtomicBoolean(false)
     private val tickPending = AtomicBoolean(false)
     private val deriveFailureReported = AtomicBoolean(false)
@@ -176,6 +181,7 @@ class EntitlementStore<S>(
             engine.recover(state, now)
         }
         state = step.state
+        _knownEverProAt.value = state.policy.knownEverProAt
         // Derived at the same instant as the replies in this step, so a reply and the publication can't disagree.
         publish(now)
         step.effects.forEach { effect ->

@@ -69,13 +69,18 @@ Its `doWork()` delegates:
 override suspend fun doWork(): Result = billing.runAckWork(inputData, runAttemptCount)
 ```
 
-By default the library schedules the worker at a 12-hour interval, for purchases made outside the app (e.g.
-resubscribing in the Play Store after the subscription expired). Play refunds a new purchase that isn't acknowledged
-within 3 days of completing
+By default the library also schedules the worker at a 12-hour interval while the install's last Pro confirmation is
+at most 90 days old, for purchases a recent buyer makes outside the app (e.g. resubscribing in the Play Store after
+the subscription expired). Play refunds a new purchase that isn't acknowledged within 3 days of completing
 ([Notify Google the purchase was processed](https://developer.android.com/google/play/billing/integrate#notifying-google)),
-and the user may not open the app in that time. The sweep needs a network connection, and Doze and app standby can
-delay it ([Optimize for Doze and App Standby](https://developer.android.com/training/monitoring-device-state/doze-standby)).
-`periodicAckSweep = false` in `EntitlementConfig` turns it off; the next start cancels the sweep.
+and the user may not open the app in that time. A first purchase made outside the app (e.g. a promo code) isn't
+covered. The sweep needs a network connection, and Doze and app standby can delay it
+([Optimize for Doze and App Standby](https://developer.android.com/training/monitoring-device-state/doze-standby)).
+
+The library checks this when the history changes, at each start and after each run of the worker, and cancels the
+sweep once the last confirmation is more than 90 days old or the record has none. While the stored history can't be
+read, it leaves the sweep as it is. `periodicAckSweep = false` in `EntitlementConfig` turns the sweep off; the next
+start cancels it.
 
 An app that sets its own WorkManager configuration (e.g. for a worker factory) implements `Configuration.Provider` and
 removes WorkManager's default initializer from its manifest, or the configuration doesn't take effect
@@ -145,10 +150,10 @@ and optionally a clock. It only builds the work. An app test initializes a test 
 constraints with `TestDriver`. To check rollback compatibility, a test `WorkerFactory` resolves the persisted worker
 class name to the previous release's implementation, and the test verifies that it runs the work.
 
-Periodic work can survive a rollback: a release from before the library may leave it scheduled. Its input sets
-`purchase.ack.mode` to `periodic` and has no `purchase.ack.expiresAt` deadline, so a worker that requires the deadline
-fails each run without sweeping. Check the fixture's `periodicSweep()` request against the previous release's worker
-too.
+Periodic work can survive a rollback: on a device with a recent Pro confirmation, a release from before the library
+may leave it scheduled. Its input sets `purchase.ack.mode` to `periodic` and has no `purchase.ack.expiresAt` deadline,
+so a worker that requires the deadline fails each run without sweeping. Check the fixture's `periodicSweep()` request
+against the previous release's worker too.
 
 ```kotlin
 val work = AckWorkFixture(PurchaseAckWorker::class.java, context.packageName)

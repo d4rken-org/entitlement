@@ -18,6 +18,7 @@ import eu.darken.entitlement.core.InertEntitlements
 import eu.darken.entitlement.core.LookupReport
 import eu.darken.entitlement.core.Outcome
 import eu.darken.entitlement.core.ProviderFailure
+import eu.darken.entitlement.core.Record
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
@@ -214,8 +215,8 @@ class PlayBillingTest {
         val scheduler = FakeScheduler()
         var posted: (() -> Unit)? = null
         val stack = PlayStack(
-            backgroundScope, CONFIG, FakePort(backgroundScope), FakeStorage(), { now }, TestHooks(), scheduler,
-            main = EmptyCoroutineContext, dispatcher = EmptyCoroutineContext, afterAppStart = { posted = it },
+            backgroundScope, CONFIG, FakePort(backgroundScope), FakeStorage(Record(everProAt = now)), { now }, TestHooks(),
+            scheduler, main = EmptyCoroutineContext, dispatcher = EmptyCoroutineContext, afterAppStart = { posted = it },
         )
         stack.start()
         runCurrent()
