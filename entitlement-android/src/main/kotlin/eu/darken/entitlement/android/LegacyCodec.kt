@@ -4,9 +4,8 @@ import eu.darken.entitlement.core.Record
 import eu.darken.entitlement.core.Verdict
 
 /**
- * The record's keys under a file's prefix (0 / "" / null when absent), e.g. for Play's `settings_gplay`:
- * `gplay.cache.lastProAt`, `gplay.cache.lastProSku`, `gplay.cache.lastAbsentAt`, `gplay.cache.proUnconfirmedAt`, and
- * `gplay.cache.owner`, which a provider without owners never writes.
+ * The record's keys under a file's prefix (0 / "" / null when absent): `<prefix>.lastProAt`, `.lastProSku`,
+ * `.lastAbsentAt`, `.proUnconfirmedAt`, and `.owner` in a file that stores owners.
  */
 internal data class LegacyKeys(
     val lastProAt: Long = 0L,
@@ -27,8 +26,11 @@ internal data class LegacyKeys(
  * | Absent(t)        | unchanged              | max(t, lastProAt), never below before |
  * | None             | unchanged              | unchanged                             |
  *
- * lastProAt survives an absence on purpose: it is the "this install once confirmed Pro" bit (`everProAt`). The owner is
- * stored as it is.
+ * lastProAt survives an absence on purpose: it is the "this install once confirmed Pro" bit (`everProAt`).
+ *
+ * That table is for a record without an owner, which adds to what is stored and keeps the stored owner. A record with an
+ * owner is that owner's whole history and is encoded from no keys: after a reset to owner B nothing of A's shows, and a
+ * reset whose write never landed (conflated, failed) can't leave an older confirmation behind.
  */
 internal object LegacyCodec {
 
@@ -42,9 +44,8 @@ internal object LegacyCodec {
     }
 
     fun encode(record: Record, stored: LegacyKeys): LegacyKeys {
-        // Another owner's keys are not this record's history: B's empty record must not decode as A's confirmation.
-        val previous = if (record.owner == stored.owner) stored else LegacyKeys()
-        val base = previous.copy(proUnconfirmedAt = record.unconfirmedSince, owner = record.owner)
+        val previous = if (record.owner == null) stored else LegacyKeys()
+        val base = previous.copy(proUnconfirmedAt = record.unconfirmedSince, owner = record.owner ?: stored.owner)
         return when (val v = record.verdict) {
             Verdict.None -> base
             is Verdict.Confirmed -> base.copy(

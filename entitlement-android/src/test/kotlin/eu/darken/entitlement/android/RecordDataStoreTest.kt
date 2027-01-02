@@ -77,7 +77,7 @@ class RecordDataStoreTest {
         clock: () -> Long = { now },
         prefix: String = PLAY_PREFIX,
     ): DataStoreRecordStorage {
-        val keys = StoredKeys(prefix)
+        val keys = StoredKeys(prefix, owned = prefix != PLAY_PREFIX)
         return DataStoreRecordStorage(recordDataStore({ file }, keys, migrations, hooks, clock, scope), scope, keys)
     }
 
@@ -490,6 +490,63 @@ class RecordDataStoreTest {
     }
 
     @Test
+    fun `the server's default file`() {
+        assertEquals(RecordFile("entitlement_server", "server.cache", owned = true), RecordFile.SERVER)
+    }
+
+    @Test
+    fun `a corrupt server file gets the server's recovery marker`() = io {
+        val f = file(RecordFile.SERVER.name).apply { writeBytes(byteArrayOf(-1, -1, -1, -1, -1)) }
+        library(f, clock = { 1_234L }, prefix = RecordFile.SERVER.keyPrefix) {
+            assertEquals(Record(), it.read())
+            assertEquals(1_234L, it.recoveredAt())
+            it.write(Record(Verdict.Confirmed(now, "subscriber"), everProAt = now, owner = "installation-a"))
+        }
+        oldApp(f) { assertEquals(1_234L, it.data.first()[longPreferencesKey("server.cache.recoveredAt")]) }
+        assertEquals("installation-a", library(f, prefix = RecordFile.SERVER.keyPrefix) { it.read() }.owner)
+    }
+
+    @Test
+    fun `a corruption handler whose hook throws still replaces the file`() = io {
+        val f = file().apply { writeBytes(byteArrayOf(-1, -1, -1, -1, -1)) }
+        val throwing = object : EntitlementHooks {
+            override fun log(priority: LogPriority, tag: String, message: () -> String) = throw IllegalStateException("hook")
+            override fun reportBug(error: Throwable) {}
+        }
+        val job = SupervisorJob()
+        try {
+            val scope = CoroutineScope(Dispatchers.IO + job)
+            val keys = StoredKeys(PLAY_PREFIX, owned = false)
+            val storage = DataStoreRecordStorage(recordDataStore({ f }, keys, emptyList(), throwing, { 1_234L }, scope), scope, keys)
+            assertEquals(Record(), storage.read())
+            assertEquals(1_234L, storage.recoveredAt())
+        } finally {
+            job.cancelAndJoin()
+        }
+    }
+
+    @Test
+    fun `a Play file neither reads nor touches a key named like an owner`() = io {
+        for (value in listOf<Any>("someone", 3L)) {
+            val f = file("owner-$value")
+            oldApp(f) {
+                LegacyApp.confirm(it, SUB_ID, now - DAY)
+                it.edit { prefs ->
+                    when (value) {
+                        is String -> prefs[stringPreferencesKey("gplay.cache.owner")] = value
+                        else -> prefs[longPreferencesKey("gplay.cache.owner")] = value as Long
+                    }
+                }
+            }
+            library(f) {
+                assertEquals(Record(Verdict.Confirmed(now - DAY, SUB_ID), everProAt = now - DAY), it.read())
+                it.write(Record(Verdict.Absent(now), everProAt = now - DAY))
+            }
+            oldApp(f) { assertEquals(value, it.data.first().asMap().entries.single { e -> e.key.name == "gplay.cache.owner" }.value) }
+        }
+    }
+
+    @Test
     fun `a Play file never gets an owner key`() = io {
         val f = file()
         library(f) {
@@ -506,6 +563,27 @@ class RecordDataStoreTest {
             it.write(Record(Verdict.Confirmed(now - DAY, "subscriber"), everProAt = now - DAY, owner = "installation-a"))
             it.write(Record(owner = "installation-b"))
             assertEquals(Record(owner = "installation-b"), it.read())
+        }
+    }
+
+    @Test
+    fun `an owner's reset whose earlier write never landed leaves no older confirmation behind`() = io {
+        // A confirmed, then reset to B (that write conflated away), then reset back to A: only the last write lands.
+        val f = file(RecordFile.SERVER.name)
+        library(f, prefix = RecordFile.SERVER.keyPrefix) {
+            it.write(Record(Verdict.Confirmed(now - DAY, "subscriber"), everProAt = now - DAY, owner = "installation-a"))
+            it.write(Record(owner = "installation-a"))
+            assertEquals(Record(owner = "installation-a"), it.read())
+        }
+    }
+
+    @Test
+    fun `a record without an owner adds to the stored owner's history`() = io {
+        val f = file(RecordFile.SERVER.name)
+        library(f, prefix = RecordFile.SERVER.keyPrefix) {
+            it.write(Record(Verdict.Confirmed(now - DAY, "subscriber"), everProAt = now - DAY, owner = "installation-a"))
+            it.write(Record(Verdict.Absent(now)))
+            assertEquals(Record(Verdict.Absent(now), everProAt = now - DAY, owner = "installation-a"), it.read())
         }
     }
 
@@ -540,6 +618,9 @@ class RecordDataStoreTest {
     fun `a storage name is a plain file name`() {
         for (name in listOf("", ".", "..", "./settings_gplay", "../settings_gplay", "a/b", "a\\b")) {
             assertFailsWith<IllegalArgumentException>(name) { RecordFile(name = name, keyPrefix = PLAY_PREFIX) }
+        }
+        for (prefix in listOf("", " ")) {
+            assertFailsWith<IllegalArgumentException>("prefix '$prefix'") { RecordFile(name = "settings_x", keyPrefix = prefix) }
         }
     }
 }

@@ -100,7 +100,7 @@ interface PlayBilling : ProDisplay, ProGate {
             ) {
                 playBilling(check != ProcessCheck.SECONDARY, hooks, config, ProcessForeground()) {
                     val clock: () -> Long = System::currentTimeMillis
-                    val records = RecordStorages.dataStore(app, hooks, storage.file)
+                    val records = RecordStorages.dataStore(app, hooks, storage.recordFile())
                     // The supplier runs at the first enqueue, not here: see PlayStack's afterAppStart.
                     val scheduler =
                         WorkManagerAckScheduler(WorkManagerEnqueuer { WorkManager.getInstance(app) }, ackWorker, app.packageName, clock)

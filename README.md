@@ -156,7 +156,7 @@ val entitlements = ServerEntitlements.create(
     ),
     hooks = hooks,
     source = source,                      // revalidate(), demandFresh()
-    storage = RecordStorages.dataStore(app, hooks), // entitlement_server, server.cache.* keys, with the owner
+    storage = storage,                    // see below
 )
 
 // In the source, once per finished attempt, in a finally:
@@ -179,9 +179,12 @@ entitlements.report(ServerReport(attemptId, owner = installationId, ServerOutcom
   lazily (e.g. through a DI `Provider`).
 - `ServerEntitlements.create(context, ...)` is in `entitlement-android`: call it once. Outside the main process it
   returns an inert instance that never calls the source or reads the storage. The pure JVM `create(scope, ...)` in
-  `entitlement-core` takes any `RecordStorage`. `RecordStorages.dataStore(context, hooks, file)` opens one DataStore per
-  file name in the process. Exclude the server history file from backup like the app's other server-bound stores: a
-  restored device is a new installation.
+  `entitlement-core` takes any `RecordStorage`.
+- `RecordStorages.dataStore(app, hooks)` is the history file, `entitlement_server` with `server.cache.*` keys and the
+  owner. Passed as it is, it counts a stored history until the first report names the current owner. If the app's
+  installation can change while its data stays (a lost device key), wrap it in a `RecordStorage` that reads another
+  installation's history as empty. The file is safe for one process only: use it, and any wrapper, in the main process,
+  and read it only when the store asks. Exclude it from backup, since a restored device is a new installation.
 
 ## Tests in apps
 

@@ -95,6 +95,7 @@ class AndroidModuleTest {
         assertEquals(FailureKind.NOT_READY, recheck.kind)
         assertEquals(Entitlement.Free(FreeBasis.NoHistory), server.snapshot().entitlement)
         assertEquals(Source("server"), server.snapshot().source)
+        assertTrue("inert" in server.diagnostics())
         assertEquals(listOf(LogPriority.WARN), logs)
     }
 

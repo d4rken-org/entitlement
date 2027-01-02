@@ -19,8 +19,7 @@ import kotlinx.coroutines.CoroutineScope
 /**
  * The server provider for an Android app. Call once; [appScope] must live as long as the process. In the main process
  * the store starts at once and revalidates on every foreground; in any other one this is an inert instance
- * ([InertEntitlements]) that never calls [source] or reads [storage]. [storage] is usually
- * [RecordStorages.dataStore] with [RecordFile.SERVER], or the app's wrapper around it.
+ * ([InertEntitlements]) that never calls [source] or reads [storage]. See [RecordStorages.dataStore].
  */
 fun ServerEntitlements.Companion.create(
     context: Context,
@@ -54,7 +53,7 @@ internal fun serverEntitlements(
 private class InertServer(private val inert: InertEntitlements) : ServerEntitlements, ProDisplay by inert, ProGate by inert {
     override fun revalidate() = inert.warnOnce()
 
-    /** Nothing is asked outside the main process: answered at once, as a source that can't ask yet would be. */
+    /** Nothing is asked outside the main process. */
     override suspend fun recheck(timeoutMs: Long): RecheckResult = RecheckResult.Failed(inert.snapshot(), FailureKind.NOT_READY)
 
     override fun demand() = inert.warnOnce()

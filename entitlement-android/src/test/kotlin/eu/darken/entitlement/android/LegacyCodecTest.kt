@@ -81,5 +81,12 @@ class LegacyCodecTest {
         assertEquals(LegacyKeys(owner = "b"), LegacyCodec.encode(Record(owner = "b"), a))
         val absentForB = LegacyCodec.encode(Record(Verdict.Absent(now), owner = "b"), a)
         assertEquals(Record(Verdict.Absent(now), owner = "b"), LegacyCodec.decode(absentForB))
+
+        // An owner's record is its whole history; a record without one adds to what is stored and keeps the owner.
+        assertEquals(LegacyKeys(owner = "a"), LegacyCodec.encode(Record(owner = "a"), a))
+        assertEquals(
+            Record(Verdict.Absent(now), everProAt = now - DAY, owner = "a"),
+            LegacyCodec.decode(LegacyCodec.encode(Record(Verdict.Absent(now)), a)),
+        )
     }
 }
