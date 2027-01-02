@@ -131,7 +131,7 @@ finished: `PurchaseOutcome.Kind.AlreadyOwned` if it was found (owned or pending)
 or why the lookup failed.
 
 `offers()` fails at once with `BillingFailure.Unavailable` while the connection's last failure was BILLING_UNAVAILABLE,
-instead of waiting out its timeout; it asks for a new connection, which the next call uses.
+instead of waiting out its timeout. It still asks for a new connection, which a later call can use once it's up.
 
 `PurchaseOutcome.Kind.PaymentDeclined` is BILLING_UNAVAILABLE ending a purchase attempt. It isn't a `BillingFailure`
 and doesn't mark billing unavailable. Play may already have told the user, as with its "Declined" sheet for a declined
