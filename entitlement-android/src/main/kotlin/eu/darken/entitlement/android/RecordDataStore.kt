@@ -32,6 +32,11 @@ data class RecordFile(
     val keyPrefix: String,
     /** Moves every key of the SharedPreferences file of the same name into the DataStore on first read. */
     val sharedPrefsMigration: Boolean = false,
+    /**
+     * Whether the file stores the history's owner, for a provider whose reports name one. A file without owners neither
+     * reads nor writes `<keyPrefix>.owner`.
+     */
+    val owned: Boolean = false,
 ) {
     init {
         // A path would let two names reach one file past the one-opener registry.
@@ -42,12 +47,10 @@ data class RecordFile(
     }
 
     companion object {
-        /** The server provider's default. */
-        val SERVER = RecordFile(name = "entitlement_server", keyPrefix = "server.cache")
+        val SERVER = RecordFile(name = "entitlement_server", keyPrefix = "server.cache", owned = true)
     }
 }
 
-/** A history storage over a [RecordFile]. */
 interface RecordFileStorage : RecordStorage {
     /** When the file was last replaced because it couldn't be parsed (the history it held is gone), or null. */
     suspend fun recoveredAt(): Long?
@@ -57,18 +60,19 @@ object RecordStorages {
     /**
      * The history in [file], opened on first use. One DataStore per file name in the process: opening a name again
      * returns the first storage, with the first caller's [hooks], and a different [RecordFile] for the same name is
-     * refused.
+     * refused. A DataStore file is safe for one process only: use the storage in the app's main process, and read it
+     * only when the store asks (creating it reads nothing). Each provider needs a file of its own.
      */
     fun dataStore(context: Context, hooks: EntitlementHooks, file: RecordFile = RecordFile.SERVER): RecordFileStorage =
         RecordDataStores.open(context, file, hooks, System::currentTimeMillis)
 }
 
-internal class StoredKeys(prefix: String) {
+internal class StoredKeys(prefix: String, owned: Boolean) {
     val lastProAt = longPreferencesKey("$prefix.lastProAt")
     val lastProSku = stringPreferencesKey("$prefix.lastProSku")
     val lastAbsentAt = longPreferencesKey("$prefix.lastAbsentAt")
     val proUnconfirmedAt = longPreferencesKey("$prefix.proUnconfirmedAt")
-    val owner = stringPreferencesKey("$prefix.owner")
+    val owner = if (owned) stringPreferencesKey("$prefix.owner") else null
 
     /** When the corruption handler last replaced the file, for diagnostics: the history it held is gone. */
     val recoveredAt = longPreferencesKey("$prefix.recoveredAt")
@@ -90,8 +94,7 @@ internal class DataStoreRecordStorage(
             prefs[keys.lastProSku] = legacy.lastProSku
             prefs[keys.lastAbsentAt] = legacy.lastAbsentAt
             prefs[keys.proUnconfirmedAt] = legacy.proUnconfirmedAt
-            // A provider without owners never writes the key.
-            if (legacy.owner != null) prefs[keys.owner] = legacy.owner else prefs.remove(keys.owner)
+            keys.owner?.let { key -> if (legacy.owner != null) prefs[key] = legacy.owner else prefs.remove(key) }
         }
     }
 
@@ -125,7 +128,7 @@ internal class DataStoreRecordStorage(
             lastProSku = value(keys.lastProSku, String::class.java) ?: "",
             lastAbsentAt = value(keys.lastAbsentAt, long) ?: 0L,
             proUnconfirmedAt = value(keys.proUnconfirmedAt, long, decisive = false) ?: 0L,
-            owner = value(keys.owner, String::class.java),
+            owner = keys.owner?.let { value(it, String::class.java) },
         )
     }
 }
@@ -144,6 +147,7 @@ internal fun recordDataStore(
     scope: CoroutineScope,
 ): DataStore<Preferences> = PreferenceDataStoreFactory.create(
     corruptionHandler = ReplaceFileCorruptionHandler { e ->
+        // A throwing hook must not keep the file from being replaced.
         try {
             hooks.log(LogPriority.WARN, TAG) { "history unreadable, replacing it: ${e::class.java.name}" }
         } catch (_: Exception) {
@@ -190,7 +194,7 @@ internal class RecordDataStores<T : Any> {
                     emptyList()
                 }
                 val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
-                val keys = StoredKeys(file.keyPrefix)
+                val keys = StoredKeys(file.keyPrefix, file.owned)
                 val dataStore = recordDataStore({ app.preferencesDataStoreFile(file.name) }, keys, migrations, hooks, clock, scope)
                 DataStoreRecordStorage(dataStore, scope, keys)
             }
